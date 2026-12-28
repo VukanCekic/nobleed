@@ -1,6 +1,6 @@
 # nobleed
 
-Give it a song, get the drums, bass, vocals and everything else back as four WAV files. It runs on your own PC, on an NVIDIA card or on the CPU alone.
+Give it a song, get the drums, bass, vocals and everything else back as four WAV files. It runs on your own PC, on an NVIDIA GPU or on the CPU alone.
 
 It is written entirely in [Blood](https://blood-lang.org), GPU kernels included: no Python, no C, no CUDA toolkit. It runs five published models on the same song and blends their results.
 
@@ -20,7 +20,7 @@ It is written entirely in [Blood](https://blood-lang.org), GPU kernels included:
 
 - MVSEP's own list sorts by bass alone, where nobleed is 8th and nobleed fast 10th.
 - Anyone can send an entry in, so the rows named after an app are not those companies' own results.
-- Times are start to finish on an RTX 3090 and a Ryzen 9 7900X, with other programs open: the median of 3 runs for fast, 1 run for the other. Without a card, fast took 9 min 29 s (1 run).
+- Times are start to finish on an RTX 3090 and a Ryzen 9 7900X, with other programs open: the median of 3 runs for fast, 1 run for the other. Without a GPU, fast took 9 min 29 s (1 run).
 
 Every other number, and how it was measured, is in [docs/measurements.md](docs/measurements.md).
 
@@ -33,7 +33,7 @@ There is no ready-made program to download yet, so you build it once.
 - **[Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)**
 - **Clang 16 or newer, with `lld-link`** on Windows. Use the installer from [LLVM's releases](https://github.com/llvm/llvm-project/releases). Put its `bin` folder on `PATH`, or point `BLOOD_CC` at `clang.exe`.
 - **On Windows:** Visual Studio Build Tools with the C++ desktop workload and a Windows 10 or 11 SDK.
-- **For the card:** an RTX 20, GTX 16 or newer with NVIDIA's ordinary driver.
+- **For the GPU:** an RTX 20, GTX 16 or newer with NVIDIA's ordinary driver.
 
 ### 2. Build it
 
@@ -90,7 +90,7 @@ nobleed can tell which kind of model it gets:
 
 | option | what it does |
 |---|---|
-| `--device cpu\|gpu\|auto` | where the work is done. `auto`, the default, takes an NVIDIA card if it can |
+| `--device cpu\|gpu\|auto` | where the work is done. `auto`, the default, takes an NVIDIA GPU if it can |
 | `--stay` | loads the models once, then splits a song for every line `SONG.wav\|OUT_DIR` it reads from its input |
 | `--vocals MODEL`, `--bass MODEL`, `--drums MODEL` | also splits with that model and averages its stem in |
 | `--share PERCENT` | how much the model named just before counts for in its stem |
@@ -103,8 +103,8 @@ The shares in the ensemble follow each model's score on MVSEP's leaderboard and 
 
 ## What is not proven
 
-- Only an RTX 3090 has been tested. RTX 20 and GTX 16 cards should work with the full-precision kernels; older ones are refused.
-- The card has not been tried on Linux, and nothing has been tried on a Mac.
+- Only an RTX 3090 has been tested. RTX 20 and GTX 16 GPUs should work with the full-precision kernels; older ones are refused.
+- The GPU has not been tried on Linux, and nothing has been tried on a Mac.
 - The ensemble has not been raced against the same five models in Python. One of them, BS-Roformer-SW, was timed both ways, but not side by side: see [the measurements](docs/measurements.md).
 
 ## Working on it
