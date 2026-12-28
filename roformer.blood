@@ -1,0 +1,248 @@
+namespace nobleed
+
+// The band-split transformer. Tokens are `[row][column][channels]`; a layer that looks along time
+// writes `[band][time]`, one that looks across bands writes `[time][band]`, so every layer reads
+// whole sequences and no separate transposes are needed.
+
+const HD: u64 = 32
+
+/// Two linear layers side by side (`[out][in]` each), every half padded with zeros to a multiple of 8.
+fn Lin.twin(c: Checkpoint, a: str, b: str, cin: u64, half: u64) -> Lin fails { ModelError } {
+    let wide = (half + 7) / 8 * 8
+    let m = std.Vec.filled<f32>(cin * 2 * wide, 0.0f32); let bias = std.Vec.filled<f32>(2 * wide, 0.0f32)
+    let t = c.tensor("${a}.weight", half * cin * (if b == "" { 2u64 } else { 1u64 }))?
+    let u = if b == "" { t.view_of()[half * cin..2 * half * cin].to_vec() } else { c.tensor("${b}.weight", half * cin)? }
+    let tb = c.tensor("${a}.bias", if b == "" { 2 * half } else { half })?
+    let ub = if b == "" { tb.view_of()[half..2 * half].to_vec() } else { c.tensor("${b}.bias", half)? }
+    for o in 0u64..half {
+        for i in 0u64..cin { m[i * 2 * wide + o] = t[o * cin + i]; m[i * 2 * wide + wide + o] = u[o * cin + i] }
+        bias[o] = tb[o]; bias[wide + o] = ub[o]
+    }
+    Lin { w: pack(m.view_of(), cin, 2 * wide), b: move bias }
+}
+
+/// A linear layer whose input is zero-padded to a multiple of 8.
+fn Lin.padded(c: Checkpoint, name: str, cin: u64, cout: u64) -> Lin fails { ModelError } {
+    let wide = (cin + 7) / 8 * 8
+    let t = c.tensor("${name}.weight", cout * cin)?
+    let m = std.Vec.filled<f32>(wide * cout, 0.0f32)
+    for o in 0u64..cout { for i in 0u64..cin { m[i * cout + o] = t[o * cin + i] } }
+    Lin { w: pack(m.view_of(), wide, cout), b: c.tensor("${name}.bias", cout)? }
+}
+
+/// `out = x * w + b` for `rows` contiguous rows.
+@inline
+fn Lin.into(l: Lin, x: [f32], rows: u64, mut out: [f32]) {
+    fill_rows(mut out, 0, rows, l.b.view_of())
+    if l.small.k > 0 { small_mul(x, rows, l.small, mut out) } else if l.middle.k > 0 { middle_mul(x, rows, l.middle, mut out) } else { mul(x, 0, l.w.k, rows, l.w, mut out, 0, l.w.n) }
+}
+
+/// The same layer with 8-bit weights; the full-size ones are dropped.
+fn Lin.shrunk(l: Lin) -> Lin {
+    Lin { w: Packed { k: l.w.k, n: l.w.n, data: std.Vec.new<f32>() }, b: l.b.clone(), small: Small.from(l.w) }
+}
+
+/// The same layer with 16-bit weights; the full-size ones are dropped.
+fn Lin.halved(l: Lin) -> Lin { Lin { w: Packed { k: l.w.k, n: l.w.n, data: std.Vec.new<f32>() }, b: l.b.clone(), middle: Middle.from(l.w) } }
+
+/// Root-mean-square norm of `rows` rows of `d` values, `stride` apart, times `scale`.
+fn rms_norm(x: [f32], from: u64, stride: u64, rows: u64, scale: [f32], eps: f32, mut out: [f32], to: u64, step: u64) {
+    let d = scale.len()
+    for r in 0u64..rows {
+        let v = x[from + r * stride..from + r * stride + d]
+        let q = all(0.0f32); let i: u64 = 0
+        while i < d { let y = ld(v, i); q = y.fma(y, q); i += 8 }
+        let g = all(1.0f32 / (std.simd.f32x8.reduce_add(q) / d.to_f32() + eps).sqrt()); i = 0
+        while i < d { std.simd.f32x8.store_slice(ld(v, i) * g * ld(scale, i), mut out, to + r * step + i); i += 8 }
+    }
+}
+
+/// `out[i] = silu(a[i]) * b[i]` where each row holds `a` then `b`, `half` values each.
+fn silu_gate(x: [f32], rows: u64, half: u64, mut out: [f32]) {
+    for r in 0u64..rows {
+        let i: u64 = 0
+        while i < half { std.simd.f32x8.store_slice(vsilu(ld(x, 2 * r * half + i)) * ld(x, (2 * r + 1) * half + i), mut out, r * half + i); i += 8 }
+    }
+}
+
+fn gelu_gate(x: [f32], rows: u64, half: u64, mut out: [f32]) {
+    for r in 0u64..rows {
+        let i: u64 = 0
+        while i < half { std.simd.f32x8.store_slice(vgelu(ld(x, 2 * r * half + i)) * ld(x, (2 * r + 1) * half + i), mut out, r * half + i); i += 8 }
+    }
+}
+
+fn add_rows(mut x: [f32], y: [f32]) {
+    let i: u64 = 0
+    while i < y.len() { std.simd.f32x8.store_slice(ld(x, i) + ld(y, i), mut x, i); i += 8 }
+}
+
+/// Pre-norm attention and gated feed-forward over one axis.
+pub struct Xf { d: u64, n1: std.Vec<f32>, n2: std.Vec<f32>, nq: std.Vec<f32>, nk: std.Vec<f32>, qkv: Lin, out: Lin, gate: Lin, down: Lin, half: u64 }
+
+fn Xf.load(c: Checkpoint, name: str, d: u64, hidden: u64) -> Xf fails { ModelError } {
+    let t = c.tensor("${name}.attn.qkv_linear.weight", 3 * d * d)?; let tb = c.tensor("${name}.attn.qkv_linear.bias", 3 * d)?
+    let q = c.tensor("${name}.attn.norm_q.scale", d)?; let k = c.tensor("${name}.attn.norm_k.scale", d)?
+    let m = std.Vec.filled<f32>(d * 3 * d, 0.0f32); let b = tb.clone(); let nq = q.clone(); let nk = k.clone()
+    // Rotary positions turn values in pairs. Reordering each head's queries and keys alike leaves their
+    // products unchanged and puts the pairs' halves side by side.
+    for o in 0u64..3 * d {
+        let i = o % HD
+        let to = if o < 2 * d { o - i + i / 2 + (i % 2) * 16 } else { o }
+        for j in 0u64..d { m[j * 3 * d + to] = t[o * d + j] }
+        b[to] = tb[o]
+        if o < d { nq[to] = q[o] } else if o < 2 * d { nk[to - d] = k[o - d] * 0.17677669529f32 }
+    }
+    Xf {
+        d: d, n1: c.tensor("${name}.norm1.scale", d)?, n2: c.tensor("${name}.norm2.scale", d)?, nq: move nq, nk: move nk,
+        qkv: Lin { w: pack(m.view_of(), d, 3 * d), b: move b }, out: Lin.padded(c, "${name}.attn.proj", d, d)?,
+        gate: Lin.twin(c, "${name}.ffn.gate_proj", "${name}.ffn.up_proj", d, hidden)?, down: Lin.padded(c, "${name}.ffn.down_proj", hidden, d)?,
+        half: (hidden + 7) / 8 * 8,
+    }
+}
+
+fn slow(i: u64) -> f64 { let e: f64 = -(i.to_f64()) / 16.0 * 9.21034037197618273607; e.exp() }
+
+fn Xf.shrunk(l: Xf) -> Xf {
+    Xf {
+        d: l.d, n1: l.n1.clone(), n2: l.n2.clone(), nq: l.nq.clone(), nk: l.nk.clone(), half: l.half,
+        qkv: l.qkv.shrunk(), out: l.out.shrunk(), gate: l.gate.shrunk(), down: l.down.shrunk(),
+    }
+}
+
+/// `[position][cos x 16 | sin x 16]`
+fn rotary(len: u64) -> std.Vec<f32> {
+    let v = std.Vec.with_capacity<f32>(len * HD)
+    for p in 0u64..len {
+        for i in 0u64..16 { v.push((p.to_f64() * slow(i)).cos().to_f32()) }
+        for i in 0u64..16 { v.push((p.to_f64() * slow(i)).sin().to_f32()) }
+    }
+    v
+}
+
+/// Turns one head's `hd` values of every token by that token's position.
+@inline
+fn rotate_head(mut x: [f32], from: u64, stride: u64, len: u64, rot: [f32], hd: u64) {
+    let half = hd / 2
+    for i in 0u64..len { for j in 0u64..half / 8 {
+        let o = from + i * stride + 8 * j; let p = i * hd + 8 * j
+        let a = ld(x, o); let b = ld(x, o + half); let c = ld(rot, p); let s = ld(rot, p + half)
+        std.simd.f32x8.store_slice(a * c - b * s, mut x, o); std.simd.f32x8.store_slice(a * s + b * c, mut x, o + half)
+    } }
+}
+
+/// One head's keys as panels of 16 tokens, ready to be the right-hand side of a product.
+@inline
+fn pack_keys(k: [f32], from: u64, stride: u64, len: u64, mut out: [f32], hd: u64) {
+    for i in 0u64..len {
+        let o = i / 16 * 16 * hd + i % 16
+        for p in 0u64..hd { out[o + 16 * p] = k[from + i * stride + p] }
+    }
+}
+
+/// One head's values as 16-wide panels `wide` deep.
+@inline
+fn pack_values(v: [f32], from: u64, stride: u64, len: u64, wide: u64, mut out: [f32], hd: u64) {
+    for j in 0u64..hd / 16 { for i in 0u64..len {
+        let at = from + i * stride + 16 * j; let to = (j * wide + i) * 16
+        std.simd.f32x8.store_slice(ld(v, at), mut out, to); std.simd.f32x8.store_slice(ld(v, at + 8), mut out, to + 8)
+    } }
+}
+
+/// Runs the layer over `seqs` sequences of `len` tokens. `across` says that token `i` of sequence `s`
+/// sits at `x[i][s]` rather than `x[s][i]`; the result is always `[s][i]`.
+fn Xf.run(l: Xf, x: [f32], seqs: u64, len: u64, across: bool, rot: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let d = l.d
+    let y = std.Vec.filled<f32>(seqs * len * d, 0.0f32)
+    let wide = (len + 15) / 16 * 16
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), len * d, { s: u64, mut part: [f32] =>
+        for i in 0u64..len {
+            let from = if across { (i * seqs + s) * d } else { (s * len + i) * d }
+            let j: u64 = 0
+            while j < d { std.simd.f32x8.store_slice(ld(x, from + j), mut part, i * d + j); j += 8 }
+        }
+        let a = std.Vec.filled<f32>(len * d, 0.0f32); let kv = std.Vec.filled<f32>(len * 3 * d, 0.0f32)
+        let score = std.Vec.filled<f32>(len * wide, 0.0f32); let kp = std.Vec.filled<f32>(wide * HD, 0.0f32); let vp = std.Vec.filled<f32>(wide * HD, 0.0f32)
+        let u = std.Vec.filled<f32>(len * 2 * l.half, 0.0f32); let g = std.Vec.filled<f32>(len * l.half, 0.0f32)
+        rms_norm(part, 0, d, len, l.n1.view_of(), 0.000001f32, mut a.view_of_mut(), 0, d)
+        l.qkv.into(a.view_of(), len, mut kv.view_of_mut())
+        let q = std.Vec.filled<f32>(len * d, 0.0f32); let k = std.Vec.filled<f32>(len * d, 0.0f32)
+        rms_norm(kv.view_of(), 0, 3 * d, len, l.nq.view_of(), 0.000001f32, mut q.view_of_mut(), 0, d)
+        rms_norm(kv.view_of(), d, 3 * d, len, l.nk.view_of(), 0.000001f32, mut k.view_of_mut(), 0, d)
+        for i in 0u64..len * d { a[i] = 0.0f32 }
+        for h in 0u64..d / HD {
+            rotate_head(mut q.view_of_mut(), h * HD, d, len, rot, HD); rotate_head(mut k.view_of_mut(), h * HD, d, len, rot, HD)
+            pack_keys(k.view_of(), h * HD, d, len, mut kp.view_of_mut(), HD)
+            pack_values(kv.view_of(), 2 * d + h * HD, 3 * d, len, wide, mut vp.view_of_mut(), HD)
+            for i in 0u64..len * wide { score[i] = 0.0f32 }
+            mul_raw(q.view_of(), h * HD, d, len, kp.view_of(), HD, wide, 0, HD, mut score.view_of_mut(), 0, wide)
+            softmax(mut score.view_of_mut(), len, len, wide)
+            mul_raw(score.view_of(), 0, wide, len, vp.view_of(), wide, HD, 0, len, mut a.view_of_mut(), h * HD, d)
+        }
+        l.out.into(a.view_of(), len, mut q.view_of_mut())
+        add_rows(mut part, q.view_of())
+        rms_norm(part, 0, d, len, l.n2.view_of(), 0.000001f32, mut a.view_of_mut(), 0, d)
+        l.gate.into(a.view_of(), len, mut u.view_of_mut())
+        silu_gate(u.view_of(), len, l.half, mut g.view_of_mut())
+        l.down.into(g.view_of(), len, mut q.view_of_mut())
+        add_rows(mut part, q.view_of())
+    })
+    y
+}
+
+/// Mixes neighbouring moments of one band: a width-7 filter per channel, then a gated layer whose
+/// channels compete by their overall level.
+struct TimeMix { conv: std.Vec<f32>, cb: std.Vec<f32>, norm: std.Vec<f32>, gate: Lin, gamma: std.Vec<f32>, beta: std.Vec<f32>, down: Lin }
+
+const TD: u64 = 128
+const TH: u64 = 341
+const TW: u64 = 344
+
+fn TimeMix.load(c: Checkpoint, name: str) -> TimeMix fails { ModelError } {
+    let g = c.tensor("${name}.grn.gamma", TH)?; let b = c.tensor("${name}.grn.beta", TH)?
+    for _ in TH..TW { g.push(0.0f32); b.push(0.0f32) }
+    let t = c.tensor("${name}.pwconv.weight", TD * 7)?; let conv = std.Vec.filled<f32>(7 * TD, 0.0f32)
+    for i in 0u64..TD { for j in 0u64..7 { conv[j * TD + i] = t[i * 7 + j] } }
+    TimeMix {
+        conv: move conv, cb: c.tensor("${name}.pwconv.bias", TD)?, norm: c.tensor("${name}.norm.scale", TD)?,
+        gate: Lin.twin(c, "${name}.proj", "", TD, TH)?, gamma: move g, beta: move b, down: Lin.padded(c, "${name}.proj_out", TH, TD)?,
+    }
+}
+
+fn TimeMix.blur(l: TimeMix, x: [f32], len: u64, mut out: [f32]) {
+    let conv = l.conv.view_of(); let cb = l.cb.view_of()
+    for t in 0u64..len {
+        // The filter's steps that fall inside the window.
+        let from = if t < 3 { 3 - t } else { 0u64 }
+        let to = if len - t < 4 { len - t + 3 } else { 7u64 }
+        let i: u64 = 0
+        while i < TD {
+            let y = ld(cb, i)
+            for j in from..to { y = ld(conv, j * TD + i).fma(ld(x, (t + j - 3) * TD + i), y) }
+            std.simd.f32x8.store_slice(y, mut out, t * TD + i)
+            i += 8
+        }
+    }
+}
+
+@inline(always)
+fn regain(mut x: [f32], at: u64, k: simd<f32, 8>, b: simd<f32, 8>) { std.simd.f32x8.store_slice(ld(x, at).fma(k, b), mut x, at) }
+
+/// In place on one band's `len` rows.
+fn TimeMix.apply(l: TimeMix, mut x: [f32], len: u64) {
+    let a = std.Vec.filled<f32>(len * TD, 0.0f32)
+    l.blur(x, len, mut a.view_of_mut())
+    let n = std.Vec.filled<f32>(len * TD, 0.0f32); let u = std.Vec.filled<f32>(len * 2 * TW, 0.0f32); let g = std.Vec.filled<f32>(len * TW, 0.0f32)
+    rms_norm(a.view_of(), 0, TD, len, l.norm.view_of(), 0.000001f32, mut n.view_of_mut(), 0, TD)
+    l.gate.into(n.view_of(), len, mut u.view_of_mut())
+    silu_gate(u.view_of(), len, TW, mut g.view_of_mut())
+    let level = [0.0f32; 344]; let beta = l.beta.view_of()
+    for t in 0u64..len { let i: u64 = 0; while i < TW { let y = ld(g.view_of(), t * TW + i); std.simd.f32x8.store_slice(y.fma(y, ld(level, i)), mut level, i); i += 8 } }
+    let sum: f32 = 0.0f32
+    for i in 0u64..TH { level[i] = level[i].sqrt(); sum += level[i] }
+    let k = 1.0f32 / (sum / TH.to_f32() + 0.000001f32)
+    for i in 0u64..TW { level[i] = level[i] * k * l.gamma[i] + 1.0f32 }
+    for t in 0u64..len { let i: u64 = 0; while i < TW { regain(mut g.view_of_mut(), t * TW + i, ld(level, i), ld(beta, i)); i += 8 } }
+    l.down.into(g.view_of(), len, mut a.view_of_mut())
+    add_rows(mut x, a.view_of())
+}

@@ -1,0 +1,92 @@
+namespace nobleed
+
+/// A stereo song on its way through windows of `size` frames, `hop` frames apart, cross-faded with `fade`. Every window is heard
+/// `turns` times: as it is, and if that is 3 also with left and right swapped and upside down. A model errs a little differently
+/// each time, so the average is closer.
+pub struct Blend { frames: u64, size: u64, hop: u64, turns: u64, total: u64, fade: std.Vec<f32>, weight: std.Vec<f32>, count: u64, stems: std.Vec<std.Vec<f32>>, settled: u64 }
+
+/// For the 48 kHz model: 2-second windows and a Hamming window.
+pub fn Blend.new(frames: u64, count: u64, hop: u64, flips: bool) -> Blend {
+    let fade = std.Vec.with_capacity<f32>(WINDOW)
+    for i in 0u64..WINDOW { fade.push((0.54 - 0.46 * (TAU * i.to_f64() / WINDOW.to_f64()).cos()).to_f32()) }
+    Blend.over(frames, count, hop, flips, move fade)
+}
+
+/// Windows as long as `fade`.
+pub fn Blend.over(frames: u64, count: u64, hop: u64, flips: bool, move fade: std.Vec<f32>) -> Blend {
+    let size = fade.len(); let turns: u64 = if flips { 3 } else { 1 }
+    let total = turns * (if frames > size { (frames - size + hop - 1) / hop + 1 } else { 1u64 })
+    Blend { frames: frames, size: size, hop: hop, turns: turns, total: total, fade: move fade, weight: std.Vec.filled<f32>(frames, 0.0f32), count: count, stems: std.Vec.new<std.Vec<f32>>(), settled: 0 }
+}
+
+/// The two channels of what the model hears in window `q`: which channel of the song each is, and the sign of both. The same turns
+/// the model's stems back.
+fn Blend.turn(b: Blend, q: u64) -> (u64, u64, f32) { if q % b.turns == 1 { (1u64, 0u64, 1.0f32) } else if q % b.turns == 2 { (0u64, 1u64, -1.0f32) } else { (0u64, 1u64, 1.0f32) } }
+
+/// Where window `q` begins. The last one ends with the song: the model does badly on a window that is mostly silence.
+fn Blend.start(b: Blend, q: u64) -> u64 { let at = q / b.turns * b.hop; if b.frames > b.size && at > b.frames - b.size { b.frames - b.size } else { at } }
+
+/// Copies window `q` into `x` and says whether there is anything to hear in it.
+pub fn Blend.cut(mut b: Blend, song: [f32], q: u64, mut x: [f32]) -> bool {
+    let at = b.start(q); let len = if b.frames - at < b.size { b.frames - at } else { b.size }
+    let loud: f32 = 0.0f32
+    let (l, r, sign) = b.turn(q)
+    for i in 0u64..b.size {
+        let here = i < len
+        x[2 * i] = if here { sign * song[2 * (at + i) + l] } else { 0.0f32 }; x[2 * i + 1] = if here { sign * song[2 * (at + i) + r] } else { 0.0f32 }
+        loud = loud + x[2 * i] * x[2 * i]; loud = loud + x[2 * i + 1] * x[2 * i + 1]
+    }
+    for i in 0u64..len { b.weight[at + i] += b.fade[i] }
+    loud > 0.0f32
+}
+
+/// Room for the parts, made only now so that a card can already work on the first window.
+fn Blend.unfold(mut b: Blend) { while b.stems.len() < b.count { b.stems.push(std.Vec.filled<f32>(2 * b.frames, 0.0f32)) } }
+
+/// Finishes the parts up to frame `to`: no later window may reach them.
+fn Blend.settle(mut b: Blend, to: u64) {
+    if to <= b.settled { return }
+    for s in 0u64..b.count { for i in b.settled..to { b.stems[s][2 * i] = b.stems[s][2 * i] / b.weight[i]; b.stems[s][2 * i + 1] = b.stems[s][2 * i + 1] / b.weight[i] } }
+    b.settled = to
+}
+
+/// Adds the parts of window `q`, `[part][frame][2]`. Windows come in order, and window `q + 1` may have been cut already.
+pub fn Blend.lay(mut b: Blend, q: u64, y: [f32]) {
+    b.unfold()
+    let at = b.start(q); let len = if b.frames - at < b.size { b.frames - at } else { b.size }; let (l, r, sign) = b.turn(q)
+    for s in 0u64..b.count { for i in 0u64..len {
+        b.stems[s][2 * (at + i)] += y[2 * (s * b.size + i) + l] * b.fade[i] * sign; b.stems[s][2 * (at + i) + 1] += y[2 * (s * b.size + i) + r] * b.fade[i] * sign
+    } }
+    if q + 1 < b.total { b.settle(b.start(q + 1)) }
+}
+
+/// The finished parts, each as interleaved stereo.
+pub fn Blend.done(move b: Blend) -> std.Vec<std.Vec<f32>> { b.unfold(); b.settle(b.frames); move b.stems }
+
+/// Splits a whole song. `window` splits one window into `count` parts.
+pub fn split_song48(song: [f32], count: u64, hop: u64, window: |[f32]| -> std.Vec<f32> from {}, done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> {
+    split_windows(Blend.new(song.len() / 2, count, hop, false), song, window, done)
+}
+
+/// The song with `lead` frames before and after it, in which it runs backwards from its ends, so that no window needs to begin or end
+/// with the song. `trim` takes them off again.
+pub fn mirrored(song: [f32], lead: u64) -> std.Vec<f32> {
+    let n = song.len() / 2; let v = std.Vec.with_capacity<f32>(2 * (n + 2 * lead)); let round = if n > 1 { 2 * (n - 1) } else { 1u64 }
+    for i in 0u64..n + 2 * lead {
+        let p = (i + (lead + round - 1) / round * round - lead) % round; if p >= n { p = round - p }
+        v.push(song[2 * p]); v.push(song[2 * p + 1])
+    }
+    v
+}
+
+pub fn trim(stem: [f32], lead: u64) -> std.Vec<f32> { stem[2 * lead..stem.len() - 2 * lead].to_vec() }
+
+/// Takes a song through all windows of `b`.
+pub fn split_windows(move b: Blend, song: [f32], window: |[f32]| -> std.Vec<f32> from {}, done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> {
+    let x = std.Vec.filled<f32>(2 * b.size, 0.0f32)
+    for q in 0u64..b.total {
+        if b.cut(song, q, mut x.view_of_mut()) { let y = window(x.view_of()); b.lay(q, y.view_of()) }
+        done(q + 1, b.total)
+    }
+    Blend.done(move b)
+}

@@ -1,0 +1,330 @@
+namespace nobleed
+
+// Every tensor is `[rows][channels]`, channels last. The spectrogram branch keeps `frames * bins`
+// rows ordered frame by frame; the waveform branch has one row per time step. With channels last a
+// convolution window is one contiguous run of floats, so each layer is a single matrix product
+// against weights that were packed at load time.
+
+/// `y = x * w + b`. `small` or `middle`, when present, is the same `w` in 8-bit or 16-bit form and is used instead.
+pub struct Lin { w: Packed, b: std.Vec<f32>, small: Small = Small.none(), middle: Middle = Middle.none() }
+
+/// Reads a convolution `[out][in][k]` (or a linear layer, `k = 1`) as `(k * in)` inputs by `out`.
+fn Lin.conv(c: Checkpoint, name: str, cin: u64, cout: u64, k: u64) -> Lin fails { ModelError } {
+    let t = c.tensor("${name}.weight", cout * cin * k)?
+    let m = std.Vec.filled<f32>(cout * cin * k, 0.0f32)
+    for o in 0u64..cout { for i in 0u64..cin { for j in 0u64..k { m[(j * cin + i) * cout + o] = t[(o * cin + i) * k + j] } } }
+    Lin { w: pack(m.view_of(), k * cin, cout), b: c.tensor("${name}.bias", cout)? }
+}
+
+/// Reads a 3x3 convolution `[out][in][bin][frame]` with inputs ordered frame, bin, channel.
+fn Lin.conv33(c: Checkpoint, name: str, cin: u64, cout: u64) -> Lin fails { ModelError } {
+    let t = c.tensor("${name}.weight", cout * cin * 9)?
+    let m = std.Vec.filled<f32>(cout * cin * 9, 0.0f32)
+    for o in 0u64..cout { for i in 0u64..cin { for f in 0u64..3 { for g in 0u64..3 {
+        m[((g * 3 + f) * cin + i) * cout + o] = t[((o * cin + i) * 3 + f) * 3 + g]
+    } } } }
+    Lin { w: pack(m.view_of(), 9 * cin, cout), b: c.tensor("${name}.bias", cout)? }
+}
+
+/// Reads a stride-4, width-8 transposed convolution. Input row `q` of the product is
+/// `[x[q - 1], x[q]]` and its output is the four steps that both of them reach.
+fn Lin.up(c: Checkpoint, name: str, cin: u64, cout: u64) -> Lin fails { ModelError } {
+    let t = c.tensor("${name}.weight", cin * cout * 8)?
+    let m = std.Vec.filled<f32>(2 * cin * 4 * cout, 0.0f32)
+    for i in 0u64..cin { for o in 0u64..cout { for r in 0u64..4 {
+        m[i * 4 * cout + r * cout + o] = t[(i * cout + o) * 8 + r + 4]
+        m[(cin + i) * 4 * cout + r * cout + o] = t[(i * cout + o) * 8 + r]
+    } } }
+    let b1 = c.tensor("${name}.bias", cout)?
+    let b = std.Vec.new<f32>()
+    for r in 0u64..4 { for o in 0u64..cout { b.push(b1[o]) } }
+    Lin { w: pack(m.view_of(), 2 * cin, 4 * cout), b: move b }
+}
+
+@inline
+fn fill_rows(mut out: [f32], from: u64, rows: u64, b: [f32]) {
+    let n = b.len()
+    for r in 0u64..rows {
+        let i: u64 = 0
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, i), mut out, from + r * n + i); i += 8 }
+        while i < n { out[from + r * n + i] = b[i]; i += 1 }
+    }
+}
+
+/// Gated linear unit: the first `c` channels times the sigmoid of the next `c`.
+fn glu(u: [f32], rows: u64, c: u64, mut out: [f32]) {
+    for r in 0u64..rows {
+        let i: u64 = 0
+        while i < c {
+            let a = std.simd.f32x8.load_slice(u, 2 * r * c + i)
+            let g = std.simd.f32x8.load_slice(u, 2 * r * c + c + i)
+            std.simd.f32x8.store_slice(a * vsigmoid(g), mut out, r * c + i)
+            i += 8
+        }
+    }
+}
+
+/// One step of the residual branch: squeeze to `h` channels with a dilated width-3 convolution,
+/// normalise, GELU, expand to `2c`, normalise, gate, scale, add.
+pub struct Residual {
+    h: u64, dil: u64, squeeze: Lin, g1w: std.Vec<f32>, g1b: std.Vec<f32>, expand: Lin, g2w: std.Vec<f32>, g2b: std.Vec<f32>, scale: std.Vec<f32>,
+    // Gram matrix of `expand` and its bias terms. They give the exact mean and variance of
+    // `expand`'s output from sums over its much smaller input, so that output is never stored.
+    gram: std.Vec<f64>, wsum: std.Vec<f64>, wb: std.Vec<f64>, bsum: f64, bb: f64,
+}
+
+fn Residual.load(c: Checkpoint, name: str, ch: u64, dil: u64) -> Residual fails { ModelError } {
+    let h = ch / 8
+    let squeeze = Lin.conv(c, "${name}.0", ch, h, 3)?
+    let expand = Lin.conv(c, "${name}.3", h, 2 * ch, 1)?
+    let t = c.tensor("${name}.3.weight", 2 * ch * h)?
+    let gram = std.Vec.filled<f64>(h * h, 0.0); let wsum = std.Vec.filled<f64>(h, 0.0); let wb = std.Vec.filled<f64>(h, 0.0)
+    let bsum: f64 = 0.0; let bb: f64 = 0.0
+    for o in 0u64..2 * ch {
+        let b = expand.b[o].to_f64()
+        bsum += b; bb += b * b
+        for i in 0u64..h {
+            let v = t[o * h + i].to_f64()
+            wsum[i] += v; wb[i] += v * b
+            for j in 0u64..h { gram[i * h + j] += v * t[o * h + j].to_f64() }
+        }
+    }
+    Residual {
+        h: h, dil: dil, squeeze: move squeeze, g1w: c.tensor("${name}.1.weight", h)?, g1b: c.tensor("${name}.1.bias", h)?,
+        expand: move expand, g2w: c.tensor("${name}.4.weight", 2 * ch)?, g2b: c.tensor("${name}.4.bias", 2 * ch)?,
+        scale: c.tensor("${name}.6.scale", ch)?, gram: move gram, wsum: move wsum, wb: move wb, bsum: bsum, bb: bb,
+    }
+}
+
+const EPS: f64 = 0.00001
+
+fn chunk_rows(rows: u64, groups: u64) -> u64 {
+    // Whole groups, about 32 chunks, and a multiple of the six-row tile when rows are independent.
+    let g = rows / groups
+    let n = (g + 31) / 32
+    if groups == 1 { n = (n + 5) / 6 * 6 }
+    if n == 0 { n = 1 }
+    n * groups
+}
+
+/// `y += residual(y)`. Row `r` belongs to group `r % groups`; neighbours in time are `groups` rows
+/// apart and each group is normalised on its own.
+fn Residual.apply(l: Residual, mut y: std.Vec<f32>, rows: u64, groups: u64, c: u64) needs { std.tasks.Tasks } {
+    let h = l.h
+    let span = chunk_rows(rows, groups)
+    let chunks = (rows + span - 1) / span
+    // Each chunk carries room for its own running sums behind its rows.
+    let tri = h * (h + 1) / 2
+    let extra = groups * (h + tri)
+    let size = span * h + extra
+    let hid = std.Vec.filled<f32>(chunks * size, 0.0f32)
+    let x = y.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut hid.view_of_mut(), size, { ci: u64, mut part: [f32] =>
+        let r0 = ci * span
+        let r1 = if r0 + span < rows { r0 + span } else { rows }
+        fill_rows(mut part, 0, r1 - r0, l.squeeze.b.view_of())
+        let reach = l.dil * groups
+        for j in 0u64..3 {
+            // Rows whose neighbour `j` exists; outside the signal it is zero.
+            let lo = if j == 0 && r0 < reach { reach } else { r0 }
+            let hi = if j == 2 && r1 + reach > rows { rows - reach } else { r1 }
+            if lo < hi {
+                mul_raw(x, (lo + j * reach - reach) * c, c, hi - lo, l.squeeze.w.data.view_of(), l.squeeze.w.k, h, j * c, (j + 1) * c, mut part, (lo - r0) * h, h)
+            }
+        }
+        for r in 0u64..r1 - r0 {
+            let g = span * h + 2 * (r % groups)
+            let a: f32 = 0.0f32; let b: f32 = 0.0f32
+            for i in 0u64..h { let v = part[r * h + i]; a += v; b += v * v }
+            part[g] += a; part[g + 1] += b
+        }
+    })
+    let count = (rows / groups * h).to_f64()
+    let mean = std.Vec.filled<f32>(groups, 0.0f32); let inv = std.Vec.filled<f32>(groups, 0.0f32)
+    for g in 0u64..groups {
+        let a: f64 = 0.0; let b: f64 = 0.0
+        for k in 0u64..chunks {
+            let o = k * size + span * h + 2 * g
+            a += hid[o].to_f64(); b += hid[o + 1].to_f64()
+            hid[o] = 0.0f32; hid[o + 1] = 0.0f32
+        }
+        let m = a / count
+        mean[g] = m.to_f32(); inv[g] = (1.0 / (b / count - m * m + EPS).sqrt()).to_f32()
+    }
+    std.tasks.par_for_chunks_mut<f32>(mut hid.view_of_mut(), size, { ci: u64, mut part: [f32] =>
+        let r0 = ci * span
+        let r1 = if r0 + span < rows { r0 + span } else { rows }
+        for r in 0u64..r1 - r0 {
+            let g = r % groups
+            let m = mean[g]; let v = inv[g]
+            for i in 0u64..h { part[r * h + i] = (part[r * h + i] - m) * v * l.g1w[i] + l.g1b[i] }
+        }
+        gelu(mut part[0..(r1 - r0) * h])
+        for r in 0u64..r1 - r0 {
+            let o = span * h + (r % groups) * (h + tri)
+            let q = o + h
+            for i in 0u64..h {
+                let v = part[r * h + i]
+                part[o + i] += v
+                for j in 0u64..i + 1 { part[q + j] += v * part[r * h + j] }
+                q += i + 1
+            }
+        }
+    })
+    let n = (rows / groups).to_f64()
+    let wide = n * (2 * c).to_f64()
+    for g in 0u64..groups {
+        let sum = n * l.bsum; let sq = n * l.bb
+        let q = h
+        for i in 0u64..h {
+            let s: f64 = 0.0
+            for k in 0u64..chunks { s += hid[k * size + span * h + g * (h + tri) + i].to_f64() }
+            sum += s * l.wsum[i]; sq += 2.0 * s * l.wb[i]
+            for j in 0u64..i + 1 {
+                let p: f64 = 0.0
+                for k in 0u64..chunks { p += hid[k * size + span * h + g * (h + tri) + q + j].to_f64() }
+                sq += p * l.gram[i * h + j] * (if i == j { 1.0 } else { 2.0 })
+            }
+            q += i + 1
+        }
+        let m = sum / wide
+        mean[g] = m.to_f32(); inv[g] = (1.0 / (sq / wide - m * m + EPS).sqrt()).to_f32()
+    }
+    let hv = hid.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), span * c, { ci: u64, mut part: [f32] =>
+        let total = part.len() / c
+        let u = std.Vec.filled<f32>(48 * 2 * c, 0.0f32)
+        let at: u64 = 0
+        while at < total {
+            let m = if total - at < 48 { total - at } else { 48u64 }
+            fill_rows(mut u.view_of_mut(), 0, m, l.expand.b.view_of())
+            mul(hv, ci * size + at * h, h, m, l.expand.w, mut u.view_of_mut(), 0, 2 * c)
+            let uv = u.view_of(); let gw = l.g2w.view_of(); let gb = l.g2b.view_of(); let sc = l.scale.view_of()
+            for r in 0u64..m {
+                let g = (at + r) % groups
+                let mu = all(mean[g]); let iv = all(inv[g])
+                let i: u64 = 0
+                while i < c {
+                    let a = ((std.simd.f32x8.load_slice(uv, 2 * r * c + i) - mu) * iv).fma(std.simd.f32x8.load_slice(gw, i), std.simd.f32x8.load_slice(gb, i))
+                    let b = ((std.simd.f32x8.load_slice(uv, 2 * r * c + c + i) - mu) * iv).fma(std.simd.f32x8.load_slice(gw, c + i), std.simd.f32x8.load_slice(gb, c + i))
+                    let o = (at + r) * c + i
+                    std.simd.f32x8.store_slice((a * vsigmoid(b)).fma(std.simd.f32x8.load_slice(sc, i), std.simd.f32x8.load_slice(part, o)), mut part, o)
+                    i += 8
+                }
+            }
+            at += m
+        }
+    })
+}
+
+/// Stride-4, width-8 convolution along `n` steps inside each of `outer` blocks, then GELU.
+fn down(x: [f32], outer: u64, n: u64, c: u64, l: Lin) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let n2 = (n + 3) / 4
+    let c2 = l.w.n
+    let y = std.Vec.filled<f32>(outer * n2 * c2, 0.0f32)
+    let span = if outer > 1 { n2 * ((outer + 63) / 64) } else { 240u64 }
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), span * c2, { ci: u64, mut part: [f32] =>
+        let total = part.len() / c2
+        fill_rows(mut part, 0, total, l.b.view_of())
+        let w = l.w.data.view_of()
+        let at: u64 = 0
+        while at < total {
+            let row = ci * span + at
+            let o = row / n2; let q = row % n2
+            let left = if total - at < n2 - q { total - at } else { n2 - q }
+            let base = o * n * c
+            // Rows whose whole window lies inside the signal go through together.
+            let inner = if q > 0 && 4 * q + 6 <= n { (n - 6) / 4 - q + 1 } else { 0u64 }
+            if inner > left { inner = left }
+            if inner > 0 {
+                mul_raw(x, base + (4 * q - 2) * c, 4 * c, inner, w, 8 * c, c2, 0, 8 * c, mut part, at * c2, c2)
+                at += inner
+            } else {
+                let p0 = if q == 0 { 2 * c } else { 0u64 }
+                let from = if q == 0 { 0u64 } else { 4 * q - 2 }
+                let p1 = if 4 * q + 6 > n { (n + 2 - 4 * q) * c } else { 8 * c }
+                mul_raw(x, base + from * c, c, 1, w, 8 * c, c2, p0, p1, mut part, at * c2, c2)
+                at += 1
+            }
+        }
+        gelu(mut part)
+    })
+    y
+}
+
+/// Width-1 convolution to `2c` channels, then the gate back to `c`.
+fn mix_channels(x: [f32], rows: u64, c: u64, l: Lin) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let y = std.Vec.filled<f32>(rows * c, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), 96 * c, { ci: u64, mut part: [f32] =>
+        let m = part.len() / c
+        let u = std.Vec.filled<f32>(m * 2 * c, 0.0f32)
+        fill_rows(mut u.view_of_mut(), 0, m, l.b.view_of())
+        mul(x, ci * 96 * c, c, m, l.w, mut u.view_of_mut(), 0, 2 * c)
+        glu(u.view_of(), m, c, mut part)
+    })
+    y
+}
+
+/// The decoder's context convolution (3 wide along `n`; also 3 wide across `outer` when `cross`), gated.
+fn context(x: [f32], outer: u64, n: u64, c: u64, l: Lin, cross: bool) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let y = std.Vec.filled<f32>(outer * n * c, 0.0f32)
+    let span = if cross { n } else { 96u64 }
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), span * c, { ci: u64, mut part: [f32] =>
+        let m = part.len() / c
+        let u = std.Vec.filled<f32>(m * 2 * c, 0.0f32)
+        fill_rows(mut u.view_of_mut(), 0, m, l.b.view_of())
+        let w = l.w.data.view_of()
+        let kw = l.w.k
+        let o = if cross { ci } else { 0u64 }
+        let q0 = if cross { 0u64 } else { ci * span }
+        for d in 0u64..3 {
+            if !cross && d != 1 { continue }
+            if (o == 0 && d == 0 && cross) || (o + d == outer + 1 && cross) { continue }
+            let base = if cross { (o + d - 1) * n } else { 0u64 }
+            let p = if cross { d * 3 * c } else { 0u64 }
+            let lo = if q0 == 0 { 1u64 } else { 0u64 }
+            let hi = if q0 + m == n { m - 1 } else { m }
+            if lo == 1 { mul_raw(x, base * c, c, 1, w, kw, 2 * c, p + c, p + 3 * c, mut u.view_of_mut(), 0, 2 * c) }
+            if hi > lo { mul_raw(x, (base + q0 + lo - 1) * c, c, hi - lo, w, kw, 2 * c, p, p + 3 * c, mut u.view_of_mut(), lo * 2 * c, 2 * c) }
+            if hi < m { mul_raw(x, (base + n - 2) * c, c, 1, w, kw, 2 * c, p, p + 2 * c, mut u.view_of_mut(), hi * 2 * c, 2 * c) }
+        }
+        glu(u.view_of(), m, c, mut part)
+    })
+    y
+}
+
+/// Stride-4 transposed convolution from `n` to `4n` steps per block (GELU unless `last`).
+fn up(x: [f32], outer: u64, n: u64, c: u64, l: Lin, last: bool) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let c2 = l.w.n / 4
+    let y = std.Vec.filled<f32>(outer * n * 4 * c2, 0.0f32)
+    let step = if outer > 1 { n } else { 120u64 }
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), step * 4 * c2, { ci: u64, mut part: [f32] =>
+        let m = part.len() / (4 * c2)
+        let o = if outer > 1 { ci } else { 0u64 }
+        let q0 = if outer > 1 { 0u64 } else { ci * step }
+        let w = l.w.data.view_of(); let kw = l.w.k; let wide = 4 * c2
+        fill_rows(mut part, 0, m, l.b.view_of())
+        let base = o * n * c
+        // Product row q covers steps 4q-2..4q+2, so the first and last rows of a chunk are split.
+        mul_raw(x, base + q0 * c, c, m - 1, w, kw, wide, 0, 2 * c, mut part, 2 * c2, wide)
+        let e = std.Vec.filled<f32>(2 * wide, 0.0f32)
+        if q0 == 0 { mul_raw(x, base, c, 1, w, kw, wide, c, 2 * c, mut e.view_of_mut(), 0, wide) }
+        else { mul_raw(x, base + (q0 - 1) * c, c, 1, w, kw, wide, 0, 2 * c, mut e.view_of_mut(), 0, wide) }
+        let q1 = q0 + m
+        if q1 == n { mul_raw(x, base + (n - 1) * c, c, 1, w, kw, wide, 0, c, mut e.view_of_mut(), wide, wide) }
+        else { mul_raw(x, base + (q1 - 1) * c, c, 1, w, kw, wide, 0, 2 * c, mut e.view_of_mut(), wide, wide) }
+        for i in 0u64..2 * c2 { part[i] += e[2 * c2 + i]; part[m * wide - 2 * c2 + i] += e[wide + i] }
+        if !last { gelu(mut part) }
+    })
+    y
+}
+
+fn add_into(mut x: std.Vec<f32>, y: [f32], n: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), 65536, { ci: u64, mut part: [f32] =>
+        let from = ci * 65536
+        if from < n {
+            let m = if n - from < part.len() { n - from } else { part.len() }
+            for i in 0u64..m { part[i] += y[from + i] }
+        }
+    })
+}

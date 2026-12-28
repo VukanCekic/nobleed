@@ -1,0 +1,98 @@
+namespace nobleed
+
+@inline(always)
+fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The bits of `v` as whole numbers. The round trip through bytes compiles to nothing.
+@inline(always)
+fn bits_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut raw, 0)
+    std.simd.i32x8.load(raw, 0)
+}
+
+@inline(always)
+fn from_bits(v: simd<i32, 8>) -> simd<f32, 8> {
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(v, mut raw, 0)
+    std.simd.f32x8.load(raw, 0)
+}
+
+/// `2^n`, where `shifted` is `n + 1.5 * 2^23`: its low mantissa bits already hold `n`, so moving
+/// them up into the exponent field is all that is left.
+@inline(always) @overflow(wrap)
+fn pow2(shifted: simd<f32, 8>) -> simd<f32, 8> {
+    from_bits((bits_of(shifted) + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23))
+}
+
+/// `e^x` for 8 lanes, within about 2 units in the last place on -60..=88. Below -60 it is exactly
+/// zero: such values cannot reach the last bit of anything they are added to here, but as subnormals
+/// they would make every later multiply many times slower.
+@inline(always)
+pub fn vexp(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, all(-87.0f32)), all(88.0f32))
+    // Adding and removing 1.5 * 2^23 rounds to the nearest whole number.
+    let big = all(12582912.0f32)
+    let shifted = x.fma(all(1.44269504f32), big)
+    let n = shifted - big
+    let r = n.fma(all(-0.693359375f32), x)
+    r = n.fma(all(0.000212194440f32), r)
+    let y = all(0.0001987569150f32)
+    y = y.fma(r, all(0.0013981999507f32))
+    y = y.fma(r, all(0.0083334519073f32))
+    y = y.fma(r, all(0.041665795894f32))
+    y = y.fma(r, all(0.16666665459f32))
+    y = y.fma(r, all(0.5f32))
+    y = (y * r).fma(r, r) + all(1.0f32)
+    std.simd.f32x8.select(x0 < all(-60.0f32), all(0.0f32), y * pow2(shifted))
+}
+
+/// Exact-form GELU, `x * 0.5 * (1 + erf(x / sqrt 2))`, with erf good to 1.5e-7.
+@inline(always)
+pub fn vgelu(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = all(0.0f32)
+    let neg = x < zero
+    let u = std.simd.f32x8.select(neg, -x, x) * all(0.70710678f32)
+    let t = all(1.0f32) / u.fma(all(0.3275911f32), all(1.0f32))
+    let y = all(1.061405429f32)
+    y = y.fma(t, all(-1.453152027f32))
+    y = y.fma(t, all(1.421413741f32))
+    y = y.fma(t, all(-0.284496736f32))
+    y = y.fma(t, all(0.254829592f32))
+    // tail = 0.5 * erfc(|x| / sqrt 2)
+    let tail = y * t * vexp(-(u * u)) * all(0.5f32)
+    x * std.simd.f32x8.select(neg, tail, all(1.0f32) - tail)
+}
+
+pub fn gelu(mut v: [f32]) {
+    let n = v.len()
+    let i: u64 = 0
+    while i + 8 <= n { std.simd.f32x8.store_slice(vgelu(std.simd.f32x8.load_slice(v, i)), mut v, i); i += 8 }
+    while i < n { v[i] = std.simd.f32x8.lane(vgelu(std.simd.f32x8.splat(v[i])), 0); i += 1 }
+}
+
+/// `1 / (1 + e^-x)`
+@inline(always)
+pub fn vsigmoid(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    one / (one + vexp(-x))
+}
+
+/// SiLU, `x / (1 + e^-x)`.
+@inline(always)
+pub fn vsilu(x: simd<f32, 8>) -> simd<f32, 8> { x * vsigmoid(x) }
+
+/// Hyperbolic tangent, within about 2 units in the last place.
+@inline(always)
+pub fn vtanh(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = all(0.0f32); let one = all(1.0f32); let u = std.simd.f32x8.select(x < zero, -x, x)
+    // Near zero the exponentials would cancel, so a series takes over.
+    let z = x * x
+    let y = all(-0.00570498872745f32)
+    y = y.fma(z, all(0.0206390887954f32))
+    y = y.fma(z, all(-0.0537397155531f32))
+    y = y.fma(z, all(0.133314422036f32))
+    y = y.fma(z, all(-0.333332819422f32))
+    let far = one - all(2.0f32) / (vexp(u + u) + one)
+    std.simd.f32x8.select(u < all(0.625f32), (y * z).fma(x, x), std.simd.f32x8.select(x < zero, -far, far))
+}

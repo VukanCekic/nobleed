@@ -1,0 +1,192 @@
+namespace nobleed
+
+const DIM: u64 = 512
+const HEADS: u64 = 8
+const HEAD: u64 = 64
+const FF: u64 = 2048
+/// Tokens handled together: enough to fill the six-row tile, few enough for the scores to stay in L2.
+const BLOCK: u64 = 48
+
+struct Norm { w: std.Vec<f32>, b: std.Vec<f32> }
+
+fn Norm.load(c: Checkpoint, name: str) -> Norm fails { ModelError } {
+    Norm { w: c.tensor("${name}.weight", DIM)?, b: c.tensor("${name}.bias", DIM)? }
+}
+
+/// One transformer layer, self- or cross-attention.
+pub struct Block {
+    n1: Norm, nmem: Norm, n2: Norm, out_norm: Norm, q: Lin, kv: Lin, out: Lin, ff1: Lin, ff2: Lin,
+    g1: std.Vec<f32>, g2: std.Vec<f32>, cross: bool,
+}
+
+fn Block.load(c: Checkpoint, name: str, cross: bool) -> Block fails { ModelError } {
+    let att = if cross { "cross_attn" } else { "self_attn" }
+    let t = c.tensor("${name}.${att}.in_proj_weight", 3 * DIM * DIM)?
+    let b = c.tensor("${name}.${att}.in_proj_bias", 3 * DIM)?
+    let qm = std.Vec.filled<f32>(DIM * DIM, 0.0f32); let km = std.Vec.filled<f32>(2 * DIM * DIM, 0.0f32)
+    let qb = std.Vec.filled<f32>(DIM, 0.0f32); let kb = std.Vec.filled<f32>(2 * DIM, 0.0f32)
+    for o in 0u64..DIM {
+        // Keys carry the 1 / sqrt(64) of scaled dot-product attention.
+        for i in 0u64..DIM {
+            qm[i * DIM + o] = t[o * DIM + i]
+            km[i * 2 * DIM + o] = t[(DIM + o) * DIM + i] * 0.125f32
+            km[i * 2 * DIM + DIM + o] = t[(2 * DIM + o) * DIM + i]
+        }
+        qb[o] = b[o]; kb[o] = b[DIM + o] * 0.125f32; kb[DIM + o] = b[2 * DIM + o]
+    }
+    let ffn = if cross { "norm3" } else { "norm2" }
+    let mem = if cross { "norm2" } else { "norm1" }
+    Block {
+        n1: Norm.load(c, "${name}.norm1")?, nmem: Norm.load(c, "${name}.${mem}")?, n2: Norm.load(c, "${name}.${ffn}")?,
+        out_norm: Norm.load(c, "${name}.norm_out")?,
+        q: Lin { w: pack(qm.view_of(), DIM, DIM), b: move qb }, kv: Lin { w: pack(km.view_of(), DIM, 2 * DIM), b: move kb },
+        out: Lin.conv(c, "${name}.${att}.out_proj", DIM, DIM, 1)?,
+        ff1: Lin.conv(c, "${name}.linear1", DIM, FF, 1)?, ff2: Lin.conv(c, "${name}.linear2", FF, DIM, 1)?,
+        g1: c.tensor("${name}.gamma_1.scale", DIM)?, g2: c.tensor("${name}.gamma_2.scale", DIM)?, cross: cross,
+    }
+}
+
+/// Layer norm of `m` rows of `x` from row `at` into `o`.
+fn layer_norm(x: [f32], at: u64, m: u64, l: Norm, mut o: [f32]) {
+    let w = l.w.view_of(); let b = l.b.view_of()
+    for r in 0u64..m {
+        let v = x[(at + r) * DIM..(at + r + 1) * DIM]
+        let s = all(0.0f32); let i: u64 = 0
+        while i < DIM { s = s + std.simd.f32x8.load_slice(v, i); i += 8 }
+        let mean = all(std.simd.f32x8.reduce_add(s) / 512.0f32)
+        let q = all(0.0f32); i = 0
+        while i < DIM { let d = std.simd.f32x8.load_slice(v, i) - mean; q = d.fma(d, q); i += 8 }
+        let inv = all(1.0f32 / (std.simd.f32x8.reduce_add(q) / 512.0f32 + 0.00001f32).sqrt())
+        i = 0
+        while i < DIM {
+            let y = ((std.simd.f32x8.load_slice(v, i) - mean) * inv).fma(std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(b, i))
+            std.simd.f32x8.store_slice(y, mut o, r * DIM + i)
+            i += 8
+        }
+    }
+}
+
+/// Softmax over the first `n` of each `stride`-wide row; padding past `n` becomes zero weight.
+fn softmax(mut s: [f32], rows: u64, n: u64, stride: u64) {
+    for r in 0u64..rows {
+        let o = r * stride
+        for i in n..stride { s[o + i] = -1000000.0f32 }
+        let top = std.simd.f32x8.load_slice(s, o); let i: u64 = 8
+        while i < stride { top = std.simd.f32x8.max(top, std.simd.f32x8.load_slice(s, o + i)); i += 8 }
+        let m = all(std.simd.f32x8.reduce_max(top))
+        let sum = all(0.0f32); i = 0
+        while i < stride {
+            let e = vexp(std.simd.f32x8.load_slice(s, o + i) - m)
+            sum = sum + e
+            std.simd.f32x8.store_slice(e, mut s, o + i)
+            i += 8
+        }
+        let k = all(1.0f32 / std.simd.f32x8.reduce_add(sum)); i = 0
+        while i < stride { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(s, o + i) * k, mut s, o + i); i += 8 }
+    }
+}
+
+/// `x + gate * y`, row by row.
+fn add_scaled(mut x: [f32], y: [f32], gate: [f32], m: u64) {
+    for r in 0u64..m {
+        let i: u64 = 0
+        while i < DIM {
+            let o = r * DIM + i
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, o).fma(std.simd.f32x8.load_slice(gate, i), std.simd.f32x8.load_slice(x, o)), mut x, o)
+            i += 8
+        }
+    }
+}
+
+/// Runs the layer on `t` tokens of `x`, attending to `s` tokens of `mem`.
+fn Block.run(l: Block, x: [f32], t: u64, mem: [f32], s: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let wide = (s + 15) / 16 * 16
+    let kv = std.Vec.filled<f32>(s * 2 * DIM, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut kv.view_of_mut(), BLOCK * 2 * DIM, { ci: u64, mut part: [f32] =>
+        let m = part.len() / (2 * DIM)
+        let a = std.Vec.filled<f32>(m * DIM, 0.0f32)
+        layer_norm(mem, ci * BLOCK, m, l.nmem, mut a.view_of_mut())
+        fill_rows(mut part, 0, m, l.kv.b.view_of())
+        mul(a.view_of(), 0, DIM, m, l.kv.w, mut part, 0, 2 * DIM)
+    })
+    // Per head: keys as 16-token panels of depth 64, then values as 16-wide panels of depth `wide`.
+    let hs = wide * HEAD
+    let packed = std.Vec.filled<f32>(HEADS * 2 * hs, 0.0f32)
+    let kvv = kv.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut packed.view_of_mut(), hs, { ci: u64, mut part: [f32] =>
+        let h = ci / 2
+        if ci % 2 == 0 {
+            for i in 0u64..s {
+                let from = kvv[i * 2 * DIM + h * HEAD..i * 2 * DIM + (h + 1) * HEAD]
+                let o = i / 16 * 16 * HEAD + i % 16
+                for p in 0u64..HEAD { part[o + 16 * p] = from[p] }
+            }
+        } else {
+            for j in 0u64..4 { for i in 0u64..s {
+                let from = i * 2 * DIM + DIM + h * HEAD + 16 * j; let o = (j * wide + i) * 16
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(kvv, from), mut part, o)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(kvv, from + 8), mut part, o + 8)
+            } }
+        }
+    })
+    let pv = packed.view_of()
+    // Each block of tokens goes through attention and the feed-forward net in one pass and leaves
+    // its sum and sum of squares behind it for the closing normalisation.
+    let size = BLOCK * DIM + 2
+    let blocks = (t + BLOCK - 1) / BLOCK
+    let tmp = std.Vec.filled<f32>(blocks * size, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut tmp.view_of_mut(), size, { ci: u64, mut part: [f32] =>
+        let at = ci * BLOCK
+        let m = if t - at < BLOCK { t - at } else { BLOCK }
+        let a = std.Vec.filled<f32>(m * DIM, 0.0f32); let q = std.Vec.filled<f32>(m * DIM, 0.0f32)
+        let score = std.Vec.filled<f32>(m * wide, 0.0f32); let u = std.Vec.filled<f32>(m * FF, 0.0f32)
+        layer_norm(x, at, m, l.n1, mut a.view_of_mut())
+        fill_rows(mut q.view_of_mut(), 0, m, l.q.b.view_of())
+        mul(a.view_of(), 0, DIM, m, l.q.w, mut q.view_of_mut(), 0, DIM)
+        for i in 0u64..m * DIM { a[i] = 0.0f32 }
+        for h in 0u64..HEADS {
+            for i in 0u64..m * wide { score[i] = 0.0f32 }
+            mul_raw(q.view_of(), h * HEAD, DIM, m, pv[2 * h * hs..(2 * h + 1) * hs], HEAD, wide, 0, HEAD, mut score.view_of_mut(), 0, wide)
+            softmax(mut score.view_of_mut(), m, s, wide)
+            mul_raw(score.view_of(), 0, wide, m, pv[(2 * h + 1) * hs..(2 * h + 2) * hs], wide, HEAD, 0, s, mut a.view_of_mut(), h * HEAD, DIM)
+        }
+        fill_rows(mut q.view_of_mut(), 0, m, l.out.b.view_of())
+        mul(a.view_of(), 0, DIM, m, l.out.w, mut q.view_of_mut(), 0, DIM)
+        for i in 0u64..m * DIM { part[i] = x[at * DIM + i] }
+        add_scaled(mut part, q.view_of(), l.g1.view_of(), m)
+        layer_norm(part, 0, m, l.n2, mut a.view_of_mut())
+        fill_rows(mut u.view_of_mut(), 0, m, l.ff1.b.view_of())
+        mul(a.view_of(), 0, DIM, m, l.ff1.w, mut u.view_of_mut(), 0, FF)
+        gelu(mut u.view_of_mut())
+        fill_rows(mut q.view_of_mut(), 0, m, l.ff2.b.view_of())
+        mul(u.view_of(), 0, FF, m, l.ff2.w, mut q.view_of_mut(), 0, DIM)
+        add_scaled(mut part, q.view_of(), l.g2.view_of(), m)
+        let sum: f64 = 0.0; let sq: f64 = 0.0
+        for r in 0u64..m {
+            let v = all(0.0f32); let w = v; let i: u64 = 0
+            while i < DIM { let y = std.simd.f32x8.load_slice(part, r * DIM + i); v = v + y; w = y.fma(y, w); i += 8 }
+            sum += std.simd.f32x8.reduce_add(v).to_f64(); sq += std.simd.f32x8.reduce_add(w).to_f64()
+        }
+        part[BLOCK * DIM] = sum.to_f32(); part[BLOCK * DIM + 1] = sq.to_f32()
+    })
+    let sum: f64 = 0.0; let sq: f64 = 0.0
+    for b in 0u64..blocks { sum += tmp[b * size + BLOCK * DIM].to_f64(); sq += tmp[b * size + BLOCK * DIM + 1].to_f64() }
+    let count = (t * DIM).to_f64()
+    let mean = sum / count
+    let inv = 1.0 / (sq / count - mean * mean + EPS).sqrt()
+    let tv = tmp.view_of()
+    let y = std.Vec.filled<f32>(t * DIM, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), BLOCK * DIM, { ci: u64, mut part: [f32] =>
+        let w = l.out_norm.w.view_of(); let b = l.out_norm.b.view_of()
+        let mu = all(mean.to_f32()); let iv = all(inv.to_f32())
+        for r in 0u64..part.len() / DIM {
+            let i: u64 = 0
+            while i < DIM {
+                let v = (std.simd.f32x8.load_slice(tv, ci * size + r * DIM + i) - mu) * iv
+                std.simd.f32x8.store_slice(v.fma(std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(b, i)), mut part, r * DIM + i)
+                i += 8
+            }
+        }
+    })
+    y
+}

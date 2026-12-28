@@ -1,0 +1,440 @@
+namespace nobleed
+
+const USAGE: str = "usage: nobleed MODEL SONG.wav [OUT_DIR] [options]\n       nobleed MODEL --stay [options]\n       nobleed --ensemble DIR SONG.wav [OUT_DIR] [options]\n\nWrites drums, bass, other and vocals as 32-bit float WAVs to OUT_DIR.\n\n  --stay                 stay open and split one song per line of input, each line SONG.wav|OUT_DIR\n  --device cpu|gpu|auto   where to do the work (default: auto, an NVIDIA card if there is one)\n  --small, --full         force small numbers (8-bit, always on the CPU) or full precision (default: whichever is faster here)\n  --window SECONDS       BS-Roformer only: how much of the song it hears at once, 1 to 47 (default: 13.35, or 20 for one stem)\n\n  --ensemble DIR         in place of MODEL: mix five models from this folder, the cleanest we know; README.md lists the files\n\nSlower and a little better, for the SubRoFormer and BS-Roformer models:\n\n  --vocals MODEL         also split with this model and average its vocals in; may be given several times. Other is then\n                         what the drums, bass and vocals leave of the song\n  --bass MODEL           the same for the bass, and --drums for the drums. These three also take HTDemucs models, on the CPU\n  --share PERCENT        how much the model named just before counts for in its stem (default: all the same)\n  --overlap N            hear every moment in N windows, 2 to 32\n  --flips                hear every window three times: as it is, with left and right swapped, and upside down\n"
+
+/// The 48 kHz model's stems, in its order.
+const STEMS48: [str; 4] = ["vocals", "bass", "drums", "other"]
+
+/// BS-Roformer's stems, in its order.
+const STEMS_BS: [str; 4] = ["bass", "drums", "other", "vocals"]
+
+/// HTDemucs' stems, in its order.
+const STEMS_OLD: [str; 4] = ["drums", "bass", "other", "vocals"]
+
+/// What comes of a model for vocals alone.
+const STEMS_ONE: [str; 2] = ["vocals", "other"]
+
+/// The ensemble: every file with the stem it adds to and its share of it, in percent. The first makes all stems.
+const ENSEMBLE: [(str, str, f32); 6] = [
+    ("BS-Roformer-SW.ckpt", "", 0.0),
+    ("bs_leap_xe_voc.ckpt", "vocals", 60.0),
+    ("subroformer_base_4stem_1400000_ema.safetensors", "vocals", 20.0),
+    ("d12395a8-e57c48e6.th", "bass", 15.0),
+    ("bs_mega_53stem_bass_mvsep.ckpt", "bass", 10.0),
+    ("subroformer_base_4stem_1400000_ema.safetensors", "drums", 10.0),
+]
+
+/// Windows of the 48 kHz model start this many frames apart.
+const HOP48: u64 = 72000
+
+@derive(Show)
+pub enum UsageError { UnknownOption { name: str }, UnknownDevice { name: str }, BadWindow { name: str }, BadShare { name: str }, BadOverlap { name: str } }
+
+/// Why the card cannot be used, for people.
+fn reason(e: nobleed.gpu.CardError) -> str {
+    match e {
+        .NoDriver => "no NVIDIA driver found",
+        .NoCard => "no usable NVIDIA card found",
+        .OldDriver { lacks } => "the NVIDIA driver is too old (it lacks ${lacks})",
+        .TooOld { code } => "the NVIDIA card or its driver is too old (error ${code}); it takes an RTX 20, GTX 16 or newer",
+        .NoMemory => "out of memory",
+        .Full { floats } => "the card has no room for ${floats * 4 / 1000000} MB more; close other programs that use it",
+        .Driver { step, code } => "the NVIDIA driver stopped at '${step}' with error ${code}",
+    }
+}
+
+fn complain(why: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes("\r${why}\n") ?? () }
+
+/// Ends the program with an explanation.
+fn stop(why: str) needs { std.sys.Stdio, std.sys.Process } { complain(why); std.sys.Process.exit(1) }
+
+/// The card, or none when it cannot be used. `must` ends the program then instead.
+fn open_card(must: bool, full: bool, long: bool) -> Option<nobleed.gpu.Engine> needs { nobleed.gpu.Cuda, nobleed.gpu.WinLoad, nobleed.gpu.UnixLoad, nobleed.gpu.Heap, std.sys.Stdio, std.sys.Process } {
+    try { .Some(nobleed.gpu.Engine.open(full, long)?) } catch { e => {
+        if must { stop("${reason(e)}; try --device cpu") }
+        // Having no card is normal; having one that does not work is worth a word.
+        if !(e is .NoDriver || e is .NoCard) { complain("${reason(e)}; using the CPU") }
+        .None
+    } }
+}
+
+/// Whether the song is itself called like a stem and lies where that stem would go.
+fn would_replace(song: str, bytes: [u8], dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in ["drums", "bass", "other", "vocals"] {
+        let path = "${dir}/${n}.wav"
+        if std.text.ends_with(song.lower(), "${n}.wav") && std.sys.Fs.exists(path)? && std.sys.Fs.read(path)?.view_of() == bytes { return true }
+    }
+    false
+}
+
+fn tick(i: u64, n: u64) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes("\r${i}/${n} ") ?? () }
+
+fn secs(from: u64, to: u64) -> str { std.text.fmt_f64_fixed((to - from).to_f64() / 1000000000.0, 2) }
+
+/// A model on the CPU. SubRoFormer keeps its file, as the CPU and the card want it in different forms.
+enum Net { Sub { file: Checkpoint, m: SubRo }, Long { m: BsRo, window: u64 } }
+/// The same model on the card.
+enum Held { Sub { g: nobleed.gpu.GSubRo }, Long { g: nobleed.gpu.GBsRo } }
+struct OnCard { engine: nobleed.gpu.Engine, held: std.Vec<Held> }
+
+/// The model's sample rate, its stems in its order, and which of them are the vocals and what is left. A model for vocals alone
+/// gets the rest of the song as its second stem.
+fn Net.rate(n: Net) -> u64 { match n { .Sub { .. } => 48000, .Long { .. } => BS_RATE } }
+fn Net.names(n: Net) -> std.Vec<str> { match n { .Sub { .. } => std.Vec.from_fn(4, { i: u64 => STEMS48[i].clone() }), .Long { m, .. } => if m.stems() == 1 { std.Vec.from_fn(2, { i: u64 => STEMS_ONE[i].clone() }) } else { std.Vec.from_fn(4, { i: u64 => STEMS_BS[i].clone() }) } } }
+fn place_in(names: [str], stem: str) -> u64 { let i: u64 = 0; while names[i] != stem { i += 1 }; i }
+fn Net.place_of(n: Net, stem: str) -> u64 { place_in(n.names().view_of(), stem) }
+/// The same for a model that is only asked for this stem: if it makes just one, that is the one.
+fn Net.part_of(n: Net, stem: str) -> u64 { match n { .Long { m, .. } => if m.stems() == 1 { 0u64 } else { n.place_of(stem) }, _ => n.place_of(stem) } }
+
+/// How carefully to listen: how many windows hear every moment, 0 for as many as the model usually has, and whether they hear it
+/// three ways.
+@derive(Copy)
+struct Care { overlap: u64, flips: bool }
+
+/// The way of a song of so many frames through the model's windows.
+fn Net.blend(n: Net, frames: u64, care: Care) -> Blend {
+    match n {
+        .Sub { .. } => Blend.new(frames, 4, if care.overlap == 0 { HOP48 } else { WINDOW / care.overlap }, care.flips),
+        .Long { m, window } => bs_blend(frames, m.stems(), window, if care.overlap == 0 { 2u64 } else { care.overlap }, care.flips),
+    }
+}
+
+/// Frames to put before and after the song, so that its ends are heard as often as its middle.
+fn Net.lead(n: Net, frames: u64, care: Care) -> u64 { care.lead(match n { .Sub { .. } => WINDOW, .Long { window, .. } => window }, frames) }
+fn Care.lead(care: Care, size: u64, frames: u64) -> u64 {
+    if care.overlap == 0 || frames <= size { 0 } else { size - size / care.overlap }
+}
+
+/// A share that model `net` has in a stem. `slow` says that it is one of the slow models.
+struct Add { stem: str, share: f32, net: u64, slow: bool }
+
+/// SubRoFormer and BS-Roformer models, ready for any number of songs: on the card, or on the CPU once `card` is none. The first
+/// makes all stems; the others add their shares to them, as `adds` says. So do the slow ones, HTDemucs, always on the CPU, with a
+/// care of their own.
+struct Splitter { nets: std.Vec<Net>, slow: std.Vec<Model>, adds: std.Vec<Add>, care: Care, slow_care: Care, card: Option<OnCard>, mode: str, must: bool }
+
+/// `mode` is "", "--small" or "--full"; `device` "cpu", "gpu" or "auto"; `window` is for BS-Roformer, 0 for the model's usual one.
+fn Splitter.open(move files: std.Vec<Checkpoint>, move adds: std.Vec<Add>, care: Care, slow_care: Care, mode: str, device: str, window: u64) -> Splitter needs { nobleed.gpu.Cuda, nobleed.gpu.WinLoad, nobleed.gpu.UnixLoad, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } fails { ModelError } {
+    let must = device == "gpu"; let long = true; for f in files { if f.has("sb_filter.w") { long = false } }
+    let engine: Option<nobleed.gpu.Engine> = if device == "cpu" { .None } else { open_card(must, mode == "--full", long) }
+    let nets = std.Vec.new<Net>(); let slow = std.Vec.new<Model>(); let places = std.Vec.new<(bool, u64)>()
+    for file in move files {
+        let old = !whole_song(file); places.push((old, if old { slow.len() } else { nets.len() }))
+        if file.has(BS_MARK) { let m = BsRo.load(file)?; let usual = if m.stems() == 1 { BS_WINDOW_ONE } else { BS_WINDOW }; nets.push(.Long { m: move m, window: if window == 0 { usual } else { window } }) }
+        else if old { slow.push(Model.load(file)?) }
+        else { let m = SubRo.load(file, engine is .None && small_for(mode))?; nets.push(.Sub { file: move file, m: move m }) }
+    }
+    for i in 0u64..adds.len() { let (old, at) = places[adds[i].net]; adds[i].slow = old; adds[i].net = at }
+    let card: Option<OnCard> = .None; let tried = false
+    if move engine is .Some(e) {
+        tried = true
+        try {
+            let held = std.Vec.new<Held>()
+            for n in nets { held.push(match n { .Sub { m, .. } => .Sub { g: e.model(m)? }, .Long { m, window } => .Long { g: e.bs_model(m, window / BS_HOP + 1)? } }) }
+            card = .Some(OnCard { engine: move e, held: move held })
+        } catch { why => {
+            if must { stop("${reason(why)}; try --device cpu") }
+            complain("${reason(why)}; using the CPU")
+            e.close()
+        } }
+    }
+    let s = Splitter { nets: move nets, slow: move slow, adds: move adds, care: care, slow_care: slow_care, card: move card, mode: mode.clone(), must: must }
+    if s.card is .None { s.settle(tried)? }
+    s
+}
+
+/// Whether SubRoFormer should run in small numbers on the CPU.
+fn small_for(mode: str) -> bool { if mode == "" { small_wins() } else { mode == "--small" } }
+
+/// Brings the models into the form that is best on the CPU. `changed` says that SubRoFormer was loaded for the card.
+fn Splitter.settle(mut s: Splitter, changed: bool) needs { std.tasks.Tasks } fails { ModelError } {
+    let nets = std.Vec.new<Net>(); let old = std.mem.replace(mut s.nets, std.Vec.new<Net>())
+    for n in move old {
+        match move n {
+            .Sub { file, m } => if changed && small_for(s.mode) { let small = SubRo.load(file, true)?; nets.push(.Sub { file: move file, m: move small }) } else { nets.push(.Sub { file: move file, m: move m }) },
+            .Long { m, window } => nets.push(.Long { m: if s.mode == "--full" { move m } else { BsRo.halved(move m) }, window: window }),
+        }
+    }
+    s.nets = move nets
+}
+
+fn Splitter.place(s: Splitter) -> str needs { std.tasks.Tasks } { if s.card is .Some(_) { "the NVIDIA card" } else { "${std.tasks.Tasks.width()} threads" } }
+
+/// What model `i` makes of a stereo song at its rate. A card that fails is given up for good. `before` of `all` windows are done.
+fn Splitter.hear(mut s: Splitter, i: u64, song: [f32], before: u64, all: u64) -> std.Vec<std.Vec<f32>> needs { nobleed.gpu.Cuda, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } fails { ModelError } {
+    let failed = false; let frames = song.len() / 2
+    if s.card is .Some(c) {
+        try {
+            match s.nets[i] {
+                .Sub { m, .. } => if c.held[i] is .Sub { g } { return c.engine.split(g, m, song, s.nets[i].blend(frames, s.care), { q: u64, _: u64 => tick(before + q, all) })? },
+                .Long { m, .. } => if c.held[i] is .Long { g } { return c.engine.bs_split(g, m, song, s.nets[i].blend(frames, s.care), { q: u64, _: u64 => tick(before + q, all) })? },
+            }
+        } catch { why => {
+            if s.must { stop("${reason(why)}; try --device cpu") }
+            complain("${reason(why)}; starting again on the CPU")
+            c.engine.close()
+            failed = true
+        } }
+    }
+    if failed { s.card = .None; s.settle(true)? }
+    let b = s.nets[i].blend(frames, s.care)
+    match s.nets[i] {
+        .Sub { m, .. } => split_windows(move b, song, { x: [f32] => m.separate(x) }, { q: u64, _: u64 => tick(before + q, all) }),
+        .Long { m, .. } => split_windows(move b, song, { x: [f32] => m.separate(x) }, { q: u64, _: u64 => tick(before + q, all) }),
+    }
+}
+
+/// What HTDemucs makes of a song that is at `rate`.
+fn hear_slow(m: Model, audio: Audio, song: [f32], rate: u64, care: Care) -> std.Vec<std.Vec<f32>> needs { std.tasks.Tasks } {
+    let other = if rate == RATE { std.Vec.new<f32>() } else { resample(audio.pcm.view_of(), audio.rate, RATE) }
+    let x = if rate == RATE { song } else { other.view_of() }
+    if care.overlap == 0 && !care.flips { return split_song(m, x, { _: u64, _: u64 => }) }
+    let lead = care.lead(SEGMENT, x.len() / 2); let long = mirrored(x, lead)
+    let got = split_often(m, long.view_of(), ht_blend(long.len() / 2, if care.overlap == 0 { 2u64 } else { care.overlap }, care.flips), { _: u64, _: u64 => })
+    std.Vec.from_fn(got.len(), { i: u64 => trim(got[i].view_of(), lead) })
+}
+
+fn hear_all(slow: std.Vec<Model>, audio: Audio, song: [f32], rate: u64, care: Care) -> std.Vec<std.Vec<std.Vec<f32>>> needs { std.tasks.Tasks } {
+    std.Vec.from_fn(slow.len(), { i: u64 => hear_slow(slow[i], audio, song, rate, care) })
+}
+
+/// Adds a share of a stem at another rate.
+fn mix_in(mut sum: std.Vec<f32>, stem: std.Vec<f32>, from: u64, rate: u64, share: f32) needs { std.tasks.Tasks } {
+    let other = if from == rate { std.Vec.new<f32>() } else { resample(stem.view_of(), from, rate) }; let v = if from == rate { stem.view_of() } else { other.view_of() }
+    for j in 0u64..std.num.min(v.len(), sum.len()) { sum[j] += share * v[j] }
+}
+
+/// What the first model and the other quick ones make of a song together, at the first one's rate and in its order.
+fn Splitter.quick(mut s: Splitter, audio: Audio, song: [f32]) -> std.Vec<std.Vec<f32>> needs { nobleed.gpu.Cuda, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } fails { ModelError } {
+    let rate = s.nets[0].rate(); let stems = std.Vec.new<std.Vec<f32>>()
+    // The song at each model's rate has a slightly different length, but the count of windows is only for show.
+    let all: u64 = 0; for n in s.nets { let frames = song.len() / 2 * n.rate() / rate; all += n.blend(frames + 2 * n.lead(frames, s.care), s.care).total }
+    let before: u64 = 0
+    for i in 0u64..s.nets.len() {
+        let mine = s.nets[i].rate(); let other = if mine == rate { std.Vec.new<f32>() } else { resample(audio.pcm.view_of(), audio.rate, mine) }
+        let x = if mine == rate { song } else { other.view_of() }; let lead = s.nets[i].lead(x.len() / 2, s.care)
+        let got = if lead == 0 { s.hear(i, x, before, all)? } else { let y = s.hear(i, mirrored(x, lead).view_of(), before, all)?; let v = std.Vec.new<std.Vec<f32>>(); for part in y { v.push(trim(part.view_of(), lead)) }; v }
+        before += s.nets[i].blend(x.len() / 2 + 2 * lead, s.care).total
+        if i == 0 {
+            stems = move got
+            // The first model keeps what the others leave of a stem.
+            for k in 0u64..stems.len() {
+                let keep = 1.0f32; for a in s.adds { if s.nets[0].place_of(a.stem) == k { keep = keep - a.share } }
+                if keep < 1.0f32 { for j in 0u64..stems[k].len() { stems[k][j] = stems[k][j] * keep } }
+            }
+            continue
+        }
+        for a in s.adds { if !a.slow && a.net == i { mix_in(mut stems[s.nets[0].place_of(a.stem)], got[s.nets[i].part_of(a.stem)], mine, rate, a.share) } }
+    }
+    stems
+}
+
+/// The stems of a song at the first model's rate, in its order. `song` is already at that rate.
+fn Splitter.split(mut s: Splitter, audio: Audio, song: [f32]) -> std.Vec<std.Vec<f32>> needs { nobleed.gpu.Cuda, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } fails { ModelError } {
+    let rate = s.nets[0].rate(); let care = s.slow_care; let rest = s.nets[0].place_of("other")
+    let slow = std.mem.replace(mut s.slow, std.Vec.new<Model>())
+    // The slow models work on the CPU while the card hears the others. Without a card they would only be in each other's way.
+    let (got, heard) = if slow.len() > 0 && s.card is .Some(_) {
+        scope {
+            let side = fork { hear_all(slow, audio, song, rate, care) }
+            let got: std.Result<std.Vec<std.Vec<f32>>, ModelError> = try { .Ok(s.quick(audio, song)?) } catch { e => .Err(e) }
+            (move got, std.tasks.Task.join_ok(move side))
+        }
+    } else {
+        let got: std.Result<std.Vec<std.Vec<f32>>, ModelError> = try { .Ok(s.quick(audio, song)?) } catch { e => .Err(e) }
+        (move got, hear_all(slow, audio, song, rate, care))
+    }
+    s.slow = move slow
+    let stems = (move got)?
+    for a in s.adds { if a.slow { mix_in(mut stems[s.nets[0].place_of(a.stem)], heard[a.net][place_in(STEMS_OLD, a.stem)], RATE, rate, a.share) } }
+    if s.adds.len() > 0 || stems.len() == 1 {
+        // What the other stems leave of the song.
+        let left = song.to_vec()
+        for k in 0u64..stems.len() { if k != rest { for j in 0u64..left.len() { left[j] = left[j] - stems[k][j] } } }
+        if rest == stems.len() { stems.push(move left) } else { stems[rest] = move left }
+    }
+    stems
+}
+
+/// Bytes written to a file at once.
+const PIECE: u64 = 1048576
+
+fn save_one(stem: [f32], from: u64, audio: Audio, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let back = resample(stem, from, audio.rate)
+    back.truncate(audio.pcm.len())
+    let bytes = write_wav(back.view_of(), audio.rate); let at: u64 = 0
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    // In pieces: Windows takes ten times as long over one large write.
+    while at < bytes.len() {
+        let end = if bytes.len() - at < PIECE { bytes.len() } else { at + PIECE }
+        at += std.sys.write_at_non_append_fd(file, at, bytes.view_of()[at..end])?
+    }
+}
+
+/// Writes the two or four stems side by side, as most of the time goes to waiting for the disk.
+fn save(stems: std.Vec<std.Vec<f32>>, names: [str], from: u64, audio: Audio, dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = all {
+        save_one(stems[0].view_of(), from, audio, "${dir}/${names[0]}.wav")?
+        save_one(stems[1].view_of(), from, audio, "${dir}/${names[1]}.wav")?
+        if stems.len() > 2 { save_one(stems[2].view_of(), from, audio, "${dir}/${names[2]}.wav")? }
+        if stems.len() > 3 { save_one(stems[3].view_of(), from, audio, "${dir}/${names[3]}.wav")? }
+    }
+}
+
+fn report(audio: Audio, t: [u64], place: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let music = std.text.fmt_f64_fixed((audio.pcm.len() / 2).to_f64() / audio.rate.to_f64(), 1)
+    std.sys.Stdio.write_out("\r${music} s of music in ${secs(t[0], t[3])} s  (load ${secs(t[0], t[1])}, split ${secs(t[1], t[2])}, write ${secs(t[2], t[3])}) on ${place}\n")?
+}
+
+/// Splits one song into files. Says what went wrong, or nothing.
+fn Splitter.attempt(mut s: Splitter, path: str, dir: str) -> str needs { nobleed.gpu.Cuda, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let bytes = try { std.sys.Fs.read(path)? } catch { why => return "cannot read it: ${why}" }
+    if try { would_replace(path, bytes.view_of(), dir)? } catch { why => return "cannot look into ${dir}: ${why}" } { return "a stem would replace the song itself" }
+    let audio = try { read_wav(bytes.view_of())? } catch { why => return "${why}" }
+    let x = resample(audio.pcm.view_of(), audio.rate, s.nets[0].rate())
+    let t1 = std.perf.now_ns()
+    let stems = try { s.split(audio, x.view_of())? } catch { why => return "${why}" }
+    let t2 = std.perf.now_ns()
+    try { save(stems, s.nets[0].names().view_of(), s.nets[0].rate(), audio, dir)?; report(audio, [t0, t1, t2, std.perf.now_ns()], s.place())? } catch { why => return "cannot write to ${dir}: ${why}" }
+    ""
+}
+
+/// Splits songs as lines `SONG.wav|OUT_DIR` come in, until the input ends. A song that fails does not end it.
+fn Splitter.stay(mut s: Splitter) needs { nobleed.gpu.Cuda, nobleed.gpu.Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("ready on ${s.place()}\n")?
+    let line = std.Vec.new<u8>(); let more = true
+    while more {
+        let new = std.bytes.Bytes.new(); more = std.sys.Stdio.read_in(mut new)? > 0
+        let got = new.view_of().to_vec(); if !more { got.push(10u8) }
+        for i in 0u64..got.len() {
+            let b = got[i]
+            if b != 10 { if b != 13 { line.push(b) }; continue }
+            let said = line.view_of().to_str() ?? ""; line = std.Vec.new<u8>()
+            if said.trim() == "" { continue }
+            let bar = std.text.rfind(said, "|") ?? { std.sys.Stdio.write_out("failed: expected SONG.wav|OUT_DIR, got ${said}\n")?; continue }
+            let why = s.attempt(said[0..bar], said[bar + 1..])
+            if why != "" { std.sys.Stdio.write_out("\rfailed: ${said[0..bar]}: ${why}\n")? }
+        }
+    }
+}
+
+/// Whether the file is a SubRoFormer or a BS-Roformer.
+fn whole_song(c: Checkpoint) -> bool { c.has("sb_filter.w") || c.has(BS_MARK) }
+
+/// The number of a model among those after the first, from 1. One that is there for several stems is loaded and run only once.
+pub fn enlist(mut more: std.Vec<str>, path: str) -> u64 {
+    for i in 0u64..more.len() { if more[i] == path { return i + 1 } }
+    more.push(path.clone()); more.len()
+}
+
+pub fn main() fails { std.sys.IoError, ModelError, AudioError, UsageError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { nobleed.gpu.WinLoad, nobleed.gpu.UnixLoad, nobleed.gpu.Heap } { provide { nobleed.gpu.Cuda } {
+        let args = std.os.args()
+        let plain = std.Vec.new<str>()
+        let mode = ""; let device = "auto"; let stay = false; let folder = ""; let window: u64 = 0; let more = std.Vec.new<str>(); let adds = std.Vec.new<Add>(); let care = Care { overlap: 0, flips: false }
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--small" || a == "--full" { mode = move a }
+            else if a == "--stay" { stay = true }
+            else if a == "--flips" { care.flips = true }
+            else if a == "--vocals" || a == "--bass" || a == "--drums" {
+                i += 1
+                if i >= args.len() { complain("${a} takes a model"); fail UsageError.UnknownOption { name: move a } }
+                adds.push(Add { stem: a[2..].clone(), share: -1.0f32, net: enlist(mut more, args[i]), slow: false })
+            }
+            else if a == "--ensemble" {
+                i += 1
+                folder = if i < args.len() { args[i].clone() } else { "" }
+                if folder == "" { complain("--ensemble takes the folder with the models"); fail UsageError.UnknownOption { name: move a } }
+            }
+            else if a == "--share" {
+                i += 1
+                let said = if i < args.len() { args[i].clone() } else { "" }
+                let v = try { std.num.parse_f64(said)? } catch { _ => -1.0 }
+                if !(v > 0.0 && v <= 100.0) || adds.len() == 0 { complain("--share takes a percentage, after the model it is for"); fail UsageError.BadShare { name: move said } }
+                adds[adds.len() - 1].share = (v / 100.0).to_f32()
+            }
+            else if a == "--overlap" {
+                i += 1
+                let said = if i < args.len() { args[i].clone() } else { "" }
+                let n = try { std.num.parse_f64(said)? } catch { _ => 0.0 }
+                if !(n >= 2.0 && n <= 32.0 && n == n.round()) { complain("--overlap takes a whole number from 2 to 32"); fail UsageError.BadOverlap { name: move said } }
+                care.overlap = n.to_u64()
+            }
+            else if a == "--device" {
+                i += 1
+                device = if i < args.len() { args[i].clone() } else { "" }
+                if device != "cpu" && device != "gpu" && device != "auto" { complain("--device takes cpu, gpu or auto"); fail UsageError.UnknownDevice { name: move device } }
+            }
+            else if a == "--window" {
+                i += 1
+                let said = if i < args.len() { args[i].clone() } else { "" }
+                let s = try { std.num.parse_f64(said)? } catch { _ => 0.0 }
+                if !(s >= 1.0 && s <= 47.0) { complain("--window takes 1 to 47 seconds"); fail UsageError.BadWindow { name: move said } }
+                window = (s * BS_RATE.to_f64() / BS_HOP.to_f64()).round().to_u64() * BS_HOP
+            }
+            else if a.starts_with("--") { complain("unknown option ${a}"); fail UsageError.UnknownOption { name: move a } }
+            else { plain.push(move a) }
+            i += 1
+        }
+        if folder != "" {
+            if adds.len() > 0 { stop("--ensemble picks its models and shares itself; leave out --vocals, --bass, --drums and --share") }
+            let lacks = ""
+            for (file, stem, share) in ENSEMBLE {
+                let path = "${folder}/${file}"
+                if !std.sys.Fs.exists(path)? && !lacks.contains(file) { lacks = "${lacks}\n  ${file}" }
+                if stem == "" { plain.insert(0, move path) ?? () } else { adds.push(Add { stem: stem.clone(), share: share / 100.0f32, net: enlist(mut more, path), slow: false }) }
+            }
+            if lacks != "" { stop("the ensemble needs these files too in ${folder} (README.md says where they are):${lacks}") }
+        }
+        if plain.len() < (if stay { 1u64 } else { 2u64 }) { std.sys.Stdio.write_out(USAGE)?; return }
+        if mode == "--small" {
+            if device == "gpu" { stop("--small is for the CPU only; leave it out or use --device cpu") }
+            device = "cpu"
+        }
+        for stem in ["vocals", "bass", "drums"] {
+            // Whoever was given no share, the first model included, splits evenly what the others leave.
+            let given = 0.0f32; let open = 1.0f32
+            for a in adds { if a.stem == stem { if a.share < 0.0f32 { open += 1.0f32 } else { given += a.share } } }
+            if given > 1.0001f32 || (given > 0.9999f32 && open > 1.0f32) { complain("the shares for the ${stem} leave nothing for the other models"); fail UsageError.BadShare { name: stem.clone() } }
+            for k in 0u64..adds.len() { if adds[k].stem == stem && adds[k].share < 0.0f32 { adds[k].share = (1.0f32 - given) / open } }
+        }
+        let special = stay || more.len() > 0 || care.overlap > 0 || care.flips || window > 0
+        let dir = if plain.len() > 2 { plain[2].clone() } else { "." }
+        let t0 = std.perf.now_ns()
+        let bytes = if stay { std.Vec.new<u8>() } else { std.sys.Fs.read(plain[1])? }
+        if !stay && would_replace(plain[1], bytes.view_of(), dir)? { stop("a stem would replace the song itself; give another OUT_DIR") }
+        let audio = if stay { Audio { rate: BS_RATE, pcm: std.Vec.new<f32>() } } else { read_wav(bytes.view_of())? }
+        let c = open_checkpoint(std.sys.Fs.read(plain[0])?)?
+        if special && !whole_song(c) { stop("--stay, --window, --vocals, --bass, --drums, --overlap and --flips need a SubRoFormer or BS-Roformer model first") }
+        if whole_song(c) {
+            let files = std.Vec.new<Checkpoint>(); files.push(move c)
+            for path in more { files.push(open_checkpoint(std.sys.Fs.read(path)?)?) }
+            if mode == "--small" { for f in files { if f.has(BS_MARK) { stop("--small is for the SubRoFormer model only") } } }
+            // In the ensemble HTDemucs counts for so little that hearing the song more often is not worth its time.
+            let slow_care = if folder == "" { care } else { Care { overlap: 0, flips: false } }
+            let s = Splitter.open(move files, move adds, care, slow_care, mode, device, window)?
+            for a in s.adds { let found = false; for n in s.nets[0].names() { if n == a.stem { found = true } }; if !found { stop("the first model makes no ${a.stem} to mix into") } }
+            if stay { s.stay()?; return }
+            let song = resample(audio.pcm.view_of(), audio.rate, s.nets[0].rate())
+            let t1 = std.perf.now_ns()
+            let stems = s.split(audio, song.view_of())?
+            let t2 = std.perf.now_ns()
+            save(stems, s.nets[0].names().view_of(), s.nets[0].rate(), audio, dir)?
+            report(audio, [t0, t1, t2, std.perf.now_ns()], s.place())?
+            return
+        }
+        if device == "gpu" { stop("the HTDemucs model runs on the CPU only; use another model or --device cpu") }
+        let song = resample(audio.pcm.view_of(), audio.rate, RATE)
+        let m = Model.load(c)?
+        let t1 = std.perf.now_ns()
+        let stems = split_song(m, song.view_of(), { i: u64, n: u64 => tick(i, n) })
+        let t2 = std.perf.now_ns()
+        save(stems, ["drums", "bass", "other", "vocals"], RATE, audio, dir)?
+        report(audio, [t0, t1, t2, std.perf.now_ns()], "${std.tasks.Tasks.width()} threads")?
+    } } } }
+}

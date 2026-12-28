@@ -1,0 +1,246 @@
+namespace nobleed.gpu
+
+// The layers and mask nets of BS-Roformer on the card. It follows `bsro.blood` step by step; spectra are made and undone on
+// the processor. On cards with matrix units the layers run in half precision with sums in full, by the kernels in
+// `swift.blood`; what is passed from layer to layer stays in full precision. Tokens then stay in the order `[band][moment]`.
+
+const ASK: u64 = nobleed.BS_ASK
+const DIM: u64 = nobleed.BS_DIM
+const ROW: u64 = nobleed.BS_ROW
+/// Tokens a layer takes at once in full precision. Whole sequences go in; the rest waits, which keeps the working memory small.
+const TOKENS: u64 = 16384
+
+/// `gates` and `bias` are the heads' gates, apart from the rest of `ask` on matrix units.
+struct GBsXf { n1: Buf, n2: Buf, ask: GLin, gates: Buf, bias: Buf, out: GLin, up: GLin, down: GLin }
+struct GBsPair { time: GBsXf, band: GBsXf }
+struct GBsBand { at: u64, wide: u64, norm: Buf, into: GLin }
+struct GBsNet { up: GLin, out: GLin }
+/// All bands of a net at once, for matrix units.
+struct GBsNets { up: Buf, bias: Buf, out: Buf, last: Buf }
+
+/// Working memory: a layer's input, its queries, keys and values, what the heads heard, the feed-forward's middle and the gates.
+struct Room { a: Buf, ask: Buf, heard: Buf, hidden: Buf, gates: Buf }
+/// What a window brings and leaves. There are two, as for SubRoFormer.
+struct BsSide { spec: Buf, masks: Buf, mark: u64 }
+
+/// Made for windows of `moments` short-time spectra, of which `held` lie in memory, and for `stems` stems.
+pub struct GBsRo { moments: u64, held: u64, stems: u64, rot: Buf, bands: std.Vec<GBsBand>, core: std.Vec<GBsPair>, norm: Buf, nets: std.Vec<GBsNet>, swift: std.Vec<GBsNets>, tasks: Buf, room: Room, y: Buf, z: Buf, sides: [BsSide; 2] }
+
+/// `n` floats of `b` from `from` on.
+fn Buf.part(b: Buf, from: u64, n: u64) -> Buf { assert from + n <= b.n; Buf { at: b.at + 4 * from, n: n } }
+
+/// What `Engine.lin` needs to rearrange BS-Roformer's largest layer, and little else.
+fn Card.long_desk(c: Card) -> Desk needs { Cuda } fails { CardError } {
+    let none = c.buf(8)?
+    Desk { a: none, q: none, k: none, kv: none, u: c.buf(nobleed.BS_INNER * 1040)?, g: none }
+}
+
+/// A layer as the CPU has it, for the full-precision kernels.
+fn Engine.panels(e: Engine, l: nobleed.Lin) -> GLin needs { Cuda } fails { CardError } { GLin { w: e.card.hold(l.w.data.view_of())?, b: e.card.hold(l.b.view_of())?, k: l.w.k, n: l.w.n } }
+
+fn Engine.bs_xf(e: Engine, l: nobleed.BsXf) -> GBsXf needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let ask = l.ask.w.data.view_of(); let n = 3 * nobleed.BS_WIDE
+    let gates = std.Vec.filled<f32>(8 * DIM, 0.0f32)
+    for h in 0u64..8 { for i in 0u64..DIM { gates[h * DIM + i] = ask[(n / 16 * DIM + i) * 16 + h] } }
+    let first = if e.units {
+        let w = c.buf(weight_words(DIM, n))?
+        e.weigh(ask, DIM, n, w, false)?
+        GLin { w: w, b: w, k: DIM, n: n }
+    } else { e.lin(l.ask)? }
+    GBsXf {
+        n1: c.hold(l.n1.view_of())?, n2: c.hold(l.n2.view_of())?, ask: move first, gates: c.hold(gates.view_of())?, bias: c.hold(l.ask.b.view_of()[n..n + 8])?,
+        out: e.lin(l.out)?, up: e.lin(l.up)?, down: e.lin(l.down)?,
+    }
+}
+
+/// How many moments of a window lie in memory: the matrix units want whole patches, and groups of 128 queries.
+fn Engine.held(e: Engine, moments: u64) -> u64 { if e.units { (moments + 127) / 128 * 128 } else { moments } }
+
+/// The same for the bands of a moment, of which matrix units take 32 at a time.
+fn Engine.across(e: Engine, cuts: u64) -> u64 { if e.units { (cuts + 31) / 32 * 32 } else { cuts } }
+
+/// Two cosines and two sines for each thread of `t_ask`.
+fn swift_rotary(rot: [f32], len: u64) -> std.Vec<f32> {
+    let v = std.Vec.with_capacity<f32>(len * 64)
+    for p in 0u64..len { for j in 0u64..4 { for l in 0u64..4 { for q in 0u64..2 { for u in 0u64..2 { v.push(rot[p * 64 + 32 * q + 8 * j + 2 * l + u]) } } } } }
+    v
+}
+
+fn Engine.bs_side(e: Engine, held: u64, stems: u64) -> BsSide needs { Cuda } fails { CardError } { BsSide { spec: e.card.buf(held * ROW)?, masks: e.card.buf(stems * held * ROW)?, mark: e.card.mark()? } }
+
+/// The mask nets, a stem's bands behind each other.
+fn Engine.bs_nets(e: Engine, m: nobleed.BsRo, net: u64) -> GBsNets needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let words = weight_words(DIM, nobleed.BS_INNER); let cuts = m.cuts(); let up = c.buf(cuts * words)?
+    let size: u64 = 0; for k in 0u64..cuts { size += weight_words(nobleed.BS_INNER, m.nets[k].out.w.n) }
+    let out = c.buf(size)?; let bias = std.Vec.new<f32>(); let last = std.Vec.new<f32>(); let at: u64 = 0
+    for k in 0u64..cuts {
+        let l = m.nets[net * cuts + k]; let n = l.out.w.n
+        e.weigh(l.up.w.data.view_of(), DIM, nobleed.BS_INNER, up.part(k * words, words), false)?
+        e.weigh(l.out.w.data.view_of(), nobleed.BS_INNER, n, out.part(at, weight_words(nobleed.BS_INNER, n)), true)?
+        for b in l.up.b { bias.push(b) }
+        for b in l.out.paired() { last.push(b) }
+        at += weight_words(nobleed.BS_INNER, n)
+    }
+    GBsNets { up: up, bias: c.hold(bias.view_of())?, out: out, last: c.hold(last.view_of())? }
+}
+
+/// What each column of groups of `t_share` does.
+fn bs_tasks(m: nobleed.BsRo) -> std.Vec<f32> {
+    let v = std.Vec.new<f32>(); let from: u64 = 0; let bias: u64 = 0
+    for k in 0u64..m.cuts() {
+        let n = m.nets[k].out.w.n; let o: u64 = 0
+        while o < n { for x in [k, o, from, bias, n, m.bands[k].at] { v.push(x.to_f32()) }; o += SLIM }
+        from += weight_words(nobleed.BS_INNER, n); bias += n
+    }
+    v
+}
+
+/// Copies a model to the card, with room for windows of up to `moments` short-time spectra.
+pub fn Engine.bs_model(e: Engine, m: nobleed.BsRo, moments: u64) -> GBsRo needs { Cuda, std.Unsafe } fails { CardError } {
+    assert moments <= nobleed.BS_MOST
+    let c = e.card; let bands = std.Vec.new<GBsBand>(); let core = std.Vec.new<GBsPair>(); let nets = std.Vec.new<GBsNet>()
+    for b in m.bands { bands.push(GBsBand { at: b.at, wide: b.wide, norm: c.hold(b.norm.view_of())?, into: e.panels(b.into)? }) }
+    for p in m.core { core.push(GBsPair { time: e.bs_xf(p.time)?, band: e.bs_xf(p.band)? }) }
+    let swift = std.Vec.new<GBsNets>()
+    if e.units { for n in 0u64..m.heads() { swift.push(e.bs_nets(m, n)?) } } else { for n in m.nets { nets.push(GBsNet { up: e.lin(n.up)?, out: e.lin(n.out)? }) } }
+    let held = e.held(moments); let size = m.cuts() * held * DIM
+    let room = e.bs_room(if e.units { e.across(m.cuts()) * held } else { TOKENS })?
+    let rot = if e.units { c.hold(swift_rotary(m.rot.view_of(), nobleed.BS_MOST).view_of())? } else { c.hold(m.rot.view_of())? }
+    GBsRo {
+        moments: moments, held: held, stems: m.stems(), rot: rot, bands: move bands, core: move core, norm: c.hold(m.norm.view_of())?, nets: move nets, swift: move swift, tasks: c.hold(bs_tasks(m).view_of())?,
+        room: move room, y: c.buf(size)?, z: c.buf(size)?, sides: [e.bs_side(held, m.stems())?, e.bs_side(held, m.stems())?],
+    }
+}
+
+/// Working memory for `rows` tokens at once.
+fn Engine.bs_room(e: Engine, rows: u64) -> Room needs { Cuda } fails { CardError } {
+    let c = e.card; let f: u64 = if e.units { 2 } else { 1 }
+    Room { a: c.buf(rows * DIM / f)?, ask: c.buf(rows * (if e.units { 3 * nobleed.BS_WIDE } else { ASK }) / f)?, heard: c.buf(rows * nobleed.BS_WIDE / f)?, hidden: c.buf(rows * nobleed.BS_INNER / f)?, gates: c.buf(rows * 8)? }
+}
+
+fn Engine.bend(e: Engine, x: Buf, count: u64, tanh: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert count <= x.n
+    e.card.run(e.run.bend, groups(count / 8), 1, 128, 0, [x.at, x.n, count, if tanh { 1u64 } else { 0u64 }])?
+}
+
+/// One layer in full precision, in place on `[seqs][len]`.
+fn Engine.long_layer(e: Engine, l: GBsXf, s: Room, y: Buf, rot: Buf, seqs: u64, len: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    let most = TOKENS / len; let at: u64 = 0; let tiles = (len + 127) / 128
+    assert most > 0 && len * 64 <= rot.n
+    while at < seqs {
+        let some = if seqs - at < most { seqs - at } else { most }; let rows = some * len; let x = y.part(at * len * DIM, rows * DIM)
+        e.norm(x, l.n1, s.a, rows, 0, DIM, 0, DIM, 2)?
+        e.mul(l.ask, s.a, rows, s.ask)?
+        e.card.run(e.run.attend_long, 8, some * tiles, 128, NEAR_LONG, [s.ask.at, s.ask.n, rot.at, rot.n, s.heard.at, s.heard.n, len, tiles])?
+        e.mul(l.out, s.heard, rows, s.a)?
+        e.add(x, s.a, rows * DIM)?
+        e.norm(x, l.n2, s.a, rows, 0, DIM, 0, DIM, 2)?
+        e.mul(l.up, s.a, rows, s.hidden)?
+        e.bend(s.hidden, rows * nobleed.BS_INNER, false)?
+        e.mul(l.down, s.hidden, rows, s.a)?
+        e.add(x, s.a, rows * DIM)?
+        at += some
+    }
+}
+
+/// `f(x * w + b)` for layers with 256 inputs and 1024 outputs, patches to patches; every `each` rows have their own layer.
+fn Engine.swift_bend(e: Engine, w: Buf, b: Buf, x: Buf, rows: u64, each: u64, out: Buf, tanh: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    let sets = rows / each; assert each % TALL == 0 && rows == sets * each && rows * DIM / 2 <= x.n && rows * nobleed.BS_INNER / 2 <= out.n
+    assert sets * weight_words(DIM, nobleed.BS_INNER) <= w.n && sets * nobleed.BS_INNER <= b.n
+    e.card.run(e.swift.bend, nobleed.BS_INNER / BROAD, rows / TALL, TALL * BROAD / 64, 0, [x.at, x.n, w.at, w.n, b.at, b.n, out.at, out.n, rows, DIM, if tanh { 1u64 } else { 0u64 }, each])?
+}
+
+/// One layer on matrix units, in place. Of each of the `seqs` sequences' `len` places the first `real` are taken. `cross` says that `y`
+/// lies as `[len][seqs]`, without the places that are not real.
+fn Engine.swift_layer(e: Engine, l: GBsXf, s: Room, y: Buf, rot: Buf, seqs: u64, len: u64, real: u64, cross: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let k = e.swift; let rows = seqs * len; let warps: u64 = 4; while len % (32 * warps) != 0 { warps -= 1 }
+    // Only attention cares which rows make a sequence, so only its way in and out goes across.
+    let (hold, run, live) = if cross { (seqs, len, real) } else { (1u64, rows, rows) }
+    assert len % 32 == 0 && len * 64 <= rot.n && (if cross { seqs * real } else { rows }) * DIM <= y.n
+    assert rows * DIM / 2 <= s.a.n && rows * 3 * nobleed.BS_WIDE / 2 <= s.ask.n && rows * nobleed.BS_WIDE / 2 <= s.heard.n && rows * 8 <= s.gates.n
+    c.run(k.ready, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, NEAR_READY, [y.at, y.n, l.n1.at, l.n1.n, l.gates.at, l.gates.n, l.bias.at, l.bias.n, s.a.at, s.a.n, s.gates.at, s.gates.n, rows, hold, run, live])?
+    c.run(k.ask, 3 * nobleed.BS_WIDE / WIDE, (rows + TALL - 1) / TALL, TALL * WIDE / 64, 0, [s.a.at, s.a.n, l.ask.w.at, l.ask.w.n, rot.at, rot.n, s.ask.at, s.ask.n, rows, len])?
+    c.run(k.hear, 8, seqs * (len / (32 * warps)), 32 * warps, 0, [s.ask.at, s.ask.n, s.gates.at, s.gates.n, s.heard.at, s.heard.n, rows, len, real, warps])?
+    e.swift_join(l.out, s.heard, rows, y, hold, run, live)?
+    c.run(k.plain, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, NEAR_READY, [y.at, y.n, l.n2.at, l.n2.n, s.a.at, s.a.n, rows, hold, run, live])?
+    e.swift_bend(l.up.w, l.up.b, s.a, rows, rows, s.hidden, false)?
+    e.swift_join(l.down, s.hidden, rows, y, hold, run, live)?
+}
+
+fn Engine.swift_join(e: Engine, l: GLin, x: Buf, rows: u64, y: Buf, hold: u64, run: u64, live: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert l.n == DIM && rows * l.k / 2 <= x.n
+    e.card.run(e.swift.join, DIM / SLIM, (rows + SLIM_TALL - 1) / SLIM_TALL, SLIM_TALL * SLIM / 64, 0, [x.at, x.n, l.w.at, l.w.n, l.b.at, l.b.n, y.at, y.n, rows, l.k, hold, run, live])?
+}
+
+/// From the spectra in `side` to its masks, `[stem][held][BS_ROW]`.
+fn Engine.bs_listen(e: Engine, g: GBsRo, side: BsSide, moments: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let s = g.room; let held = e.held(moments); let y = g.y; let z = g.z; let part = held * DIM; let cuts = g.bands.len()
+    for k in 0u64..cuts {
+        let b = g.bands[k]
+        e.norm(side.spec, b.norm, s.a, held, b.at, ROW, 0, b.wide, 2)?
+        e.mul(b.into, s.a, held, y.part(k * part, part))?
+    }
+    c.nudge()
+    for i in 0u64..g.core.len() {
+        if e.units {
+            e.swift_layer(g.core[i].time, s, y, g.rot, cuts, held, moments, false)?
+            e.swift_layer(g.core[i].band, s, y, g.rot, held, e.across(cuts), cuts, true)?
+        } else {
+            e.long_layer(g.core[i].time, s, y, g.rot, cuts, held)?
+            e.turn(y, z, held, cuts, DIM)?
+            e.long_layer(g.core[i].band, s, z, g.rot, held, cuts)?
+            e.turn(z, y, cuts, held, DIM)?
+        }
+        c.nudge()
+    }
+    if e.units { let rows = cuts * held; c.run(e.swift.plain, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, NEAR_READY, [y.at, y.n, g.norm.at, g.norm.n, z.at, z.n, rows, 1, rows, rows])? }
+    else { e.norm(y, g.norm, z, cuts * held, 0, DIM, 0, DIM, 2)? }
+    for n in 0u64..g.swift.len() {
+        let l = g.swift[n]; let to = side.masks.part(nobleed.bs_stem(n) * held * ROW, held * ROW); let rows = cuts * held
+        e.swift_bend(l.up, l.bias, z, rows, held, s.hidden, true)?
+        c.run(e.swift.share, g.tasks.n / TASK, held / TALL, TALL * SLIM / 64, 0, [s.hidden.at, s.hidden.n, l.out.at, l.out.n, l.last.at, l.last.n, g.tasks.at, g.tasks.n, to.at, to.n, held, ROW, if n < g.stems { 0u64 } else { 1u64 }])?
+    }
+    for n in 0u64..g.nets.len() {
+        let k = n % cuts; let wide = g.bands[k].wide; let net = n / cuts; let l = g.nets[n]
+        let to = side.masks.part(nobleed.bs_stem(net) * held * ROW, held * ROW)
+        e.mul(l.up, z.part(k * part, part), held, s.hidden)?
+        e.bend(s.hidden, held * nobleed.BS_INNER, true)?
+        e.mul(l.out, s.hidden, held, s.ask)?
+        c.run(e.run.share, groups(held * wide / 8), 1, 128, 0, [s.ask.at, s.ask.n, to.at, to.n, wide, held * wide, g.bands[k].at, ROW, if net < g.stems { 0u64 } else { 1u64 }])?
+    }
+}
+
+/// Queues the work on a window's spectra without waiting; `bs_collect` fetches the masks. Moments past the window are zeros.
+pub fn Engine.bs_start(e: Engine, g: GBsRo, side: u64, spec: [f32], moments: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert moments <= g.moments && spec.len() == e.held(moments) * ROW
+    e.card.slip_in(g.sides[side].spec.at, spec)?
+    e.bs_listen(g, g.sides[side], moments)?
+    e.card.set(g.sides[side].mark)?
+    e.card.nudge()
+}
+
+pub fn Engine.bs_collect(e: Engine, g: GBsRo, side: u64, mut masks: [f32]) needs { Cuda } fails { CardError } {
+    assert masks.len() <= g.sides[side].masks.n
+    e.card.reach(g.sides[side].mark)?
+    e.card.slip_out(mut masks, g.sides[side].masks.at)?
+}
+
+/// `split_windows` with the layers on the card. The next window is queued before the one at work is done, and the processor
+/// prepares and finishes windows meanwhile.
+pub fn Engine.bs_split(e: Engine, g: GBsRo, m: nobleed.BsRo, song: [f32], move b: nobleed.Blend, done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> needs { Cuda, std.Unsafe, std.tasks.Tasks } fails { CardError } {
+    let x = std.Vec.filled<f32>(2 * b.size, 0.0f32)
+    let moments = b.size / nobleed.BS_HOP + 1; let held = e.held(moments); let last = std.Vec.new<f32>()
+    // Big, so it is made only once the card has something to do.
+    let masks = std.Vec.new<f32>()
+    // Whether the window before is at work.
+    let busy = false
+    for q in 0u64..b.total + 1 {
+        let loud = q < b.total && b.cut(song, q, mut x.view_of_mut()); let spec = std.Vec.new<f32>()
+        if loud { spec = m.spectrum(x.view_of(), held); e.bs_start(g, q % 2, spec.view_of(), moments)? }
+        if masks.len() == 0 { masks = std.Vec.filled<f32>(g.stems * held * ROW, 0.0f32) }
+        if busy { e.bs_collect(g, 1 - q % 2, mut masks.view_of_mut())?; let y = m.render(last.view_of(), masks.view_of(), moments); b.lay(q - 1, y.view_of()) }
+        if q > 0 { done(q, b.total) }
+        busy = loud; last = move spec
+    }
+    nobleed.Blend.done(move b)
+}

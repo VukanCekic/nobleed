@@ -1,0 +1,378 @@
+namespace nobleed
+
+// BS-Roformer with 256 numbers a token: pairs of time and band transformers over the bands of a 44.1 kHz spectrogram, then one
+// small net per stem and band that makes the masks. How many pairs, bands and stems there are is up to the file: BS-Roformer-SW
+// has 12 pairs, 62 bands and 6 stems, and there are models for vocals alone. A window has any length that is a multiple of
+// `BS_HOP`; it is `moments` short-time spectra long, one more than its hops.
+
+pub const BS_RATE: u64 = 44100
+pub const BS_HOP: u64 = 512
+const BS_FFT: u64 = 2048
+/// Channels of a token.
+pub const BS_DIM: u64 = 256
+/// Channels of a head, all heads together, and between the two halves of the feed-forward and mask nets.
+pub const BS_HEAD: u64 = 64
+pub const BS_WIDE: u64 = 512
+pub const BS_INNER: u64 = 1024
+/// Queries, keys and values of the 8 heads, then the heads' gates.
+pub const BS_ASK: u64 = 1544
+/// Floats of one spectrum: 1025 bins of left re, left im, right re, right im, and four zeros up to a multiple of 8.
+pub const BS_ROW: u64 = 4104
+/// Frames of a window in BS-Roformer-SW's own settings, and in those of most models for vocals alone, up to a whole hop.
+pub const BS_WINDOW: u64 = 588800
+pub const BS_WINDOW_ONE: u64 = 881664
+/// Longest window, in short-time spectra; about 47 seconds.
+pub const BS_MOST: u64 = 4096
+/// The norms' guard against dividing by zero. PyTorch's is as good as none.
+const BS_EPS: f32 = 0.000000000000000000000000000001f32
+
+/// Which stem a net's mask is added to. The nets of a file with six are bass, drums, other, vocals, guitar and piano; the last
+/// two join other. A file with one net has whatever it was trained for.
+pub fn bs_stem(net: u64) -> u64 { if net < 4 { net } else { 2 } }
+
+/// A linear layer straight from the file. Inputs are padded with zeros to a multiple of 8, and so is each of `parts` equal
+/// parts of the outputs.
+fn Lin.flat(c: Checkpoint, name: str, cin: u64, cout: u64, parts: u64, bias: bool) -> Lin fails { ModelError } {
+    let t = c.tensor("${name}.weight", cout * cin)?
+    let tb = if bias { c.tensor("${name}.bias", cout)? } else { std.Vec.filled<f32>(cout, 0.0f32) }
+    let k = (cin + 7) / 8 * 8; let part = cout / parts; let wide = (part + 7) / 8 * 8; let n = parts * wide
+    let d = std.Vec.filled<f32>((n + 15) / 16 * 16 * k, 0.0f32); let b = std.Vec.filled<f32>(n, 0.0f32)
+    for o in 0u64..cout {
+        let q = o / part * wide + o % part; let to = q / 16 * 16 * k + q % 16
+        b[q] = tb[o]
+        for i in 0u64..cin { d[to + 16 * i] = t[o * cin + i] }
+    }
+    Lin { w: Packed { k: k, n: n, data: move d }, b: move b }
+}
+
+/// The same, but the layer comes out as if it had `kin` inputs and `kout` outputs: the ones it lacks are zeros. For mask nets that are
+/// narrower in the middle.
+fn Lin.widened(c: Checkpoint, name: str, cin: u64, cout: u64, parts: u64, kin: u64, kout: u64) -> Lin fails { ModelError } {
+    let l = Lin.flat(c, name, cin, cout, parts, true)?
+    if cin == kin && cout == kout { return l }
+    let k = (kin + 7) / 8 * 8; let n = std.num.max(l.w.n, (kout + 7) / 8 * 8); let d = std.Vec.filled<f32>((n + 15) / 16 * 16 * k, 0.0f32); let b = std.Vec.filled<f32>(n, 0.0f32)
+    for q in 0u64..l.w.n { b[q] = l.b[q]; for i in 0u64..l.w.k { d[(q / 16 * k + i) * 16 + q % 16] = l.w.data[(q / 16 * l.w.k + i) * 16 + q % 16] } }
+    Lin { w: Packed { k: k, n: n, data: move d }, b: move b }
+}
+
+/// Pre-norm attention with a gate per head, and a plain feed-forward net, over one axis.
+pub struct BsXf { n1: std.Vec<f32>, n2: std.Vec<f32>, ask: Lin, out: Lin, up: Lin, down: Lin }
+
+fn BsXf.load(c: Checkpoint, name: str) -> BsXf fails { ModelError } {
+    let t = c.tensor("${name}.0.to_qkv.weight", 3 * BS_WIDE * BS_DIM)?
+    let g = c.tensor("${name}.0.to_gates.weight", 8 * BS_DIM)?; let gb = c.tensor("${name}.0.to_gates.bias", 8)?
+    let m = std.Vec.filled<f32>(BS_DIM * BS_ASK, 0.0f32); let b = std.Vec.filled<f32>(BS_ASK, 0.0f32)
+    // As in `Xf.load`: positions turn values in pairs, whose halves are put side by side.
+    for o in 0u64..3 * BS_WIDE {
+        let i = o % BS_HEAD
+        let to = if o < 2 * BS_WIDE { o - i + i / 2 + i % 2 * (BS_HEAD / 2) } else { o }
+        // Keys carry the 1 / sqrt(64) of the scores.
+        let f = if o >= BS_WIDE && o < 2 * BS_WIDE { 0.125f32 } else { 1.0f32 }
+        for j in 0u64..BS_DIM { m[j * BS_ASK + to] = t[o * BS_DIM + j] * f }
+    }
+    for h in 0u64..8 { b[3 * BS_WIDE + h] = gb[h]; for j in 0u64..BS_DIM { m[j * BS_ASK + 3 * BS_WIDE + h] = g[h * BS_DIM + j] } }
+    BsXf {
+        n1: c.tensor("${name}.0.norm.gamma", BS_DIM)?, n2: c.tensor("${name}.1.net.0.gamma", BS_DIM)?,
+        ask: Lin { w: pack(m.view_of(), BS_DIM, BS_ASK), b: move b }, out: Lin.flat(c, "${name}.0.to_out.0", BS_WIDE, BS_DIM, 1, false)?,
+        up: Lin.flat(c, "${name}.1.net.1", BS_DIM, BS_INNER, 1, true)?, down: Lin.flat(c, "${name}.1.net.4", BS_INNER, BS_DIM, 1, true)?,
+    }
+}
+
+/// `[position][cos x 32 | sin x 32]`. The angles are rounded to 32 bits, as in PyTorch.
+fn bs_rotary(freqs: [f32], len: u64) -> std.Vec<f32> {
+    let v = std.Vec.with_capacity<f32>(len * BS_HEAD)
+    for p in 0u64..len {
+        for f in freqs { v.push((p.to_f32() * f).to_f64().cos().to_f32()) }
+        for f in freqs { v.push((p.to_f32() * f).to_f64().sin().to_f32()) }
+    }
+    v
+}
+
+/// Memory for what the layers hear, `[sequence][head][token][64]`, and for the heads' gates, `[token][8]`: too big to be made anew
+/// for every layer.
+pub struct BsRoom { heard: std.Vec<f32>, gates: std.Vec<f32> }
+
+pub fn BsRoom.new(tokens: u64) -> BsRoom { BsRoom { heard: std.Vec.filled<f32>(tokens * BS_WIDE, 0.0f32), gates: std.Vec.filled<f32>(tokens * 8, 0.0f32) } }
+
+/// Runs the layer in place over `seqs` sequences of `len` tokens. Token `i` of sequence `s` lies at `y[s][i]`, or at `y[i][s]` if
+/// `across`. The work is cut so that what a thread needs at a time stays in its core's own cache.
+pub fn BsXf.run(l: BsXf, mut y: [f32], seqs: u64, len: u64, across: bool, rot: [f32], mut room: BsRoom) needs { std.tasks.Tasks } {
+    let rows = seqs * len; assert y.len() == rows * BS_DIM && rows * BS_WIDE <= room.heard.len()
+    l.gate(y, mut room.gates[0..rows * 8])
+    l.listen(y, room.gates.view_of(), seqs, len, across, rot, mut room.heard[0..rows * BS_WIDE])
+    let heard = room.heard.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut y, BLOCK * BS_DIM, { c: u64, mut part: [f32] =>
+        let m = part.len() / BS_DIM; let v = std.Vec.filled<f32>(m * BS_WIDE, 0.0f32); let a = std.Vec.filled<f32>(m * BS_DIM, 0.0f32); let u = std.Vec.filled<f32>(m * BS_INNER, 0.0f32)
+        for r in 0u64..m {
+            let at = c * BLOCK + r; let s = if across { at % seqs } else { at / len }; let i = if across { at / seqs } else { at % len }
+            for h in 0u64..8 { for j in 0u64..BS_HEAD / 8 { std.simd.f32x8.store_slice(ld(heard, ((s * 8 + h) * len + i) * BS_HEAD + 8 * j), mut v, r * BS_WIDE + h * BS_HEAD + 8 * j) } }
+        }
+        l.out.into(v.view_of(), m, mut a.view_of_mut())
+        add_rows(mut part, a.view_of())
+        rms_norm(part, 0, BS_DIM, m, l.n2.view_of(), BS_EPS, mut a.view_of_mut(), 0, BS_DIM)
+        l.up.into(a.view_of(), m, mut u.view_of_mut())
+        gelu(mut u.view_of_mut())
+        l.down.into(u.view_of(), m, mut a.view_of_mut())
+        add_rows(mut part, a.view_of())
+    })
+}
+
+/// The gates of every token's heads, in the order of `y`.
+fn BsXf.gate(l: BsXf, y: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut out, BLOCK * 8, { c: u64, mut o: [f32] =>
+        let m = o.len() / 8; let a = std.Vec.filled<f32>(m * BS_DIM, 0.0f32); let pairs = std.Vec.filled<i32>(m * BS_DIM / 2, 0i32); let worth = std.Vec.filled<f32>(m, 0.0f32)
+        rms_norm(y, c * BLOCK * BS_DIM, BS_DIM, m, l.n1.view_of(), BS_EPS, mut a.view_of_mut(), 0, BS_DIM)
+        fill_rows(mut o, 0, m, l.ask.b.view_of()[3 * BS_WIDE..BS_ASK])
+        l.pair(a.view_of(), m, mut pairs.view_of_mut(), mut worth.view_of_mut())
+        l.want(a.view_of(), pairs.view_of(), worth.view_of(), m, 3 * BS_WIDE, 8, mut o)
+        for i in 0u64..m { std.simd.f32x8.store_slice(vsigmoid(ld(o, 8 * i)), mut o, 8 * i) }
+    })
+}
+
+/// Normed rows as the 16-bit form of `ask` takes them, if there is one.
+fn BsXf.pair(l: BsXf, a: [f32], rows: u64, mut pairs: [i32], mut worth: [f32]) { if l.ask.middle.k > 0 { pair_up(a, rows, BS_DIM, mut pairs, mut worth) } }
+
+/// Adds `n` outputs of `ask` from output `from` on: a head's queries, keys or values, or all gates. The rows come both ways from `pair`.
+fn BsXf.want(l: BsXf, a: [f32], pairs: [i32], worth: [f32], rows: u64, from: u64, n: u64, mut out: [f32]) {
+    if l.ask.middle.k > 0 { middle_raw(pairs, worth, rows, l.ask.middle, from, from + n, mut out, n); return }
+    let w = l.ask.w.data.view_of()
+    mul_raw(a, 0, BS_DIM, rows, w[from * BS_DIM..(from + (n + 15) / 16 * 16) * BS_DIM], BS_DIM, n, 0, BS_DIM, mut out, 0, n)
+}
+
+/// What every head hears, gated, `[sequence][head][token][64]`.
+fn BsXf.listen(l: BsXf, y: [f32], gates: [f32], seqs: u64, len: u64, across: bool, rot: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    // Long sequences are shared out by head, short ones whole.
+    let heads: u64 = if len > 256 { 1 } else { 8 }; let wide = (len + 15) / 16 * 16; let step = if across { seqs } else { 1u64 }
+    std.tasks.par_for_chunks_mut<f32>(mut out, heads * len * BS_HEAD, { q: u64, mut o: [f32] =>
+        let s = q * heads / 8; let base = if across { s } else { s * len }
+        // The normed rows, all at once if several heads want them. Then one head's queries, keys and values, the latter two in panels.
+        let a = std.Vec.filled<f32>((if heads > 1 { len } else { BLOCK }) * BS_DIM, 0.0f32); let t = std.Vec.filled<f32>(BLOCK * BS_HEAD, 0.0f32); let score = std.Vec.filled<f32>(BLOCK * wide, 0.0f32)
+        let ask = std.Vec.filled<f32>(len * BS_HEAD, 0.0f32); let kp = std.Vec.filled<f32>(wide * BS_HEAD, 0.0f32); let vp = std.Vec.filled<f32>(wide * BS_HEAD, 0.0f32)
+        let some = a.len() / BS_DIM; let pairs = std.Vec.filled<i32>(some * BS_DIM / 2, 0i32); let worth = std.Vec.filled<f32>(some, 0.0f32)
+        if heads > 1 { rms_norm(y, base * BS_DIM, step * BS_DIM, len, l.n1.view_of(), BS_EPS, mut a.view_of_mut(), 0, BS_DIM); l.pair(a.view_of(), len, mut pairs.view_of_mut(), mut worth.view_of_mut()) }
+        for n in 0u64..heads {
+            let h = q * heads % 8 + n; let at: u64 = 0
+            while at < len {
+                let m = if len - at < BLOCK { len - at } else { BLOCK }; let from = if heads > 1 { at } else { 0u64 }; let turn = rot[at * BS_HEAD..(at + m) * BS_HEAD]
+                if heads == 1 { rms_norm(y, (base + at * step) * BS_DIM, step * BS_DIM, m, l.n1.view_of(), BS_EPS, mut a.view_of_mut(), 0, BS_DIM); l.pair(a.view_of(), m, mut pairs.view_of_mut(), mut worth.view_of_mut()) }
+                for kind in 0u64..3 {
+                    for i in 0u64..m * BS_HEAD { t[i] = 0.0f32 }
+                    l.want(a[from * BS_DIM..(from + m) * BS_DIM], pairs[from * BS_DIM / 2..(from + m) * BS_DIM / 2], worth[from..from + m], m, kind * BS_WIDE + h * BS_HEAD, BS_HEAD, mut t.view_of_mut())
+                    if kind < 2 { rotate_head(mut t.view_of_mut(), 0, BS_HEAD, m, turn, BS_HEAD) }
+                    if kind == 0 { let i: u64 = 0; while i < m * BS_HEAD { std.simd.f32x8.store_slice(ld(t.view_of(), i), mut ask, at * BS_HEAD + i); i += 8 } }
+                    else if kind == 1 { pack_keys(t.view_of(), 0, BS_HEAD, m, mut kp[at * BS_HEAD..wide * BS_HEAD], BS_HEAD) }
+                    else { pack_values(t.view_of(), 0, BS_HEAD, m, wide, mut vp[at * 16..wide * BS_HEAD], BS_HEAD) }
+                }
+                at += m
+            }
+            at = 0
+            while at < len {
+                let m = if len - at < BLOCK { len - at } else { BLOCK }; let to = (n * len + at) * BS_HEAD
+                for i in 0u64..m * wide { score[i] = 0.0f32 }
+                for i in to..to + m * BS_HEAD { o[i] = 0.0f32 }
+                mul_raw(ask.view_of(), at * BS_HEAD, BS_HEAD, m, kp.view_of(), BS_HEAD, wide, 0, BS_HEAD, mut score.view_of_mut(), 0, wide)
+                softmax(mut score.view_of_mut(), m, len, wide)
+                mul_raw(score.view_of(), 0, wide, m, vp.view_of(), wide, BS_HEAD, 0, len, mut o, to, BS_HEAD)
+                for i in 0u64..m {
+                    let g = all(gates[(base + (at + i) * step) * 8 + h]); let j: u64 = 0
+                    while j < BS_HEAD { let e = to + i * BS_HEAD + j; std.simd.f32x8.store_slice(ld(o, e) * g, mut o, e); j += 8 }
+                }
+                at += m
+            }
+        }
+    })
+}
+
+struct BsPair { time: BsXf, band: BsXf }
+
+/// One band's share of a spectrum, `wide` floats from `at` on, and its way into the layers.
+struct BsBand { at: u64, wide: u64, norm: std.Vec<f32>, into: Lin }
+
+/// What makes one stem's mask for one band: a layer, tanh, and a layer whose second half of outputs gates the first.
+struct BsNet { up: Lin, out: Lin }
+
+/// `nets` holds every band of the first net, then every band of the next.
+pub struct BsRo { plan: Plan, hann: std.Vec<f32>, rot: std.Vec<f32>, bands: std.Vec<BsBand>, core: std.Vec<BsPair>, norm: std.Vec<f32>, nets: std.Vec<BsNet> }
+
+/// How many bands the spectrum is cut into, mask nets there are, and stems come out.
+pub fn BsRo.cuts(m: BsRo) -> u64 { m.bands.len() }
+pub fn BsRo.heads(m: BsRo) -> u64 { m.nets.len() / m.bands.len() }
+pub fn BsRo.stems(m: BsRo) -> u64 { std.num.min(m.heads(), 4) }
+
+/// A tensor that only this kind of model has.
+pub const BS_MARK: str = "band_split.to_features.0.0.gamma"
+
+pub fn BsRo.load(c: Checkpoint) -> BsRo needs { std.tasks.Tasks } fails { ModelError } {
+    let bands = std.Vec.new<BsBand>(); let at: u64 = 0; let sizes = std.Vec.new<u64>()
+    while c.has("band_split.to_features.${bands.len()}.0.gamma") {
+        let name = "band_split.to_features.${bands.len()}"
+        let d = c.size("${name}.0.gamma"); let wide = (d + 7) / 8 * 8
+        if d == 0 || at % 8 != 0 || at + wide > BS_ROW { fail ModelError.WrongSize { name: "${name}.0.gamma" } }
+        // The norm averages over the padding too, which this takes back.
+        let g = c.tensor("${name}.0.gamma", d)?; let f = (d.to_f64() / wide.to_f64()).sqrt()
+        for i in 0u64..d { g[i] = (g[i].to_f64() * f).to_f32() }
+        for _ in d..wide { g.push(0.0f32) }
+        bands.push(BsBand { at: at, wide: wide, norm: move g, into: Lin.flat(c, "${name}.1", d, BS_DIM, 1, true)? })
+        sizes.push(d); at += wide
+    }
+    if at != BS_ROW { fail ModelError.WrongSize { name: "band_split" } }
+    let cuts = bands.len(); let depth: u64 = 0; let heads: u64 = 0
+    while c.has("layers.${depth}.0.layers.0.0.norm.gamma") { depth += 1 }
+    while c.has("mask_estimators.${heads}.to_freqs.0.0.0.weight") { heads += 1 }
+    if depth == 0 { fail ModelError.Missing { name: "layers" } }
+    if heads != 1 && heads != 6 { fail ModelError.WrongSize { name: "mask_estimators" } }
+    // The middle of the mask nets is two or four times as wide as a token.
+    let inner = c.size("mask_estimators.0.to_freqs.0.0.0.bias")
+    if inner == 0 || inner > BS_INNER { fail ModelError.WrongSize { name: "mask_estimators.0.to_freqs.0.0.0.bias" } }
+    let core = std.Vec.new<BsPair>()
+    let pairs = std.tasks.par_map(std.Vec.from_fn(depth, { i: u64 => i }), { i: u64 => try { BsPair { time: BsXf.load(c, "layers.${i}.0.layers.0")?, band: BsXf.load(c, "layers.${i}.1.layers.0")? } } })
+    for p in move pairs { core.push(p?) }
+    let nets = std.Vec.new<BsNet>()
+    let made = std.tasks.par_map(std.Vec.from_fn(heads * cuts, { n: u64 => n }), { n: u64 =>
+        let name = "mask_estimators.${n / cuts}.to_freqs.${n % cuts}.0"
+        try { BsNet { up: Lin.widened(c, "${name}.0", BS_DIM, inner, 1, BS_DIM, BS_INNER)?, out: Lin.widened(c, "${name}.2", inner, 2 * sizes[n % cuts], 2, BS_INNER, 2 * sizes[n % cuts])? } }
+    })
+    for n in move made { nets.push(n?) }
+    let hann = std.Vec.with_capacity<f32>(BS_FFT)
+    for i in 0u64..BS_FFT { hann.push((0.5 - 0.5 * (TAU * i.to_f64() / BS_FFT.to_f64()).cos()).to_f32()) }
+    BsRo {
+        plan: Plan.new(BS_FFT), hann: move hann, rot: bs_rotary(c.tensor("layers.0.0.layers.0.0.rotary_embed.freqs", BS_HEAD / 2)?.view_of(), BS_MOST),
+        bands: move bands, core: move core, norm: c.tensor("final_norm.gamma", BS_DIM)?, nets: move nets,
+    }
+}
+
+fn BsXf.halved(l: BsXf) -> BsXf { BsXf { n1: l.n1.clone(), n2: l.n2.clone(), ask: l.ask.halved(), out: l.out.halved(), up: l.up.halved(), down: l.down.halved() } }
+
+/// The same model with the layers' weights in 16 bits, for the processor. Attention itself stays in full precision.
+pub fn BsRo.halved(move m: BsRo) -> BsRo needs { std.tasks.Tasks } {
+    let core = std.tasks.par_map(m.core, { p: BsPair => BsPair { time: p.time.halved(), band: p.band.halved() } })
+    let nets = std.tasks.par_map(m.nets, { n: BsNet => BsNet { up: n.up.halved(), out: n.out.halved() } })
+    m.core = move core; m.nets = move nets
+    m
+}
+
+/// Short-time spectra of a window of interleaved stereo, `[moment][BS_ROW]`, with zeros after them up to `held` moments. Left and
+/// right share one complex transform.
+pub fn BsRo.spectrum(m: BsRo, mix: [f32], held: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let len = mix.len() / 2; assert len % BS_HOP == 0 && len >= BS_FFT && held > len / BS_HOP
+    let out = std.Vec.filled<f32>(held * BS_ROW, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), BS_ROW, { t: u64, mut o: [f32] =>
+        if t > len / BS_HOP { return }
+        let xr = [0.0f32; 2048]; let xi = [0.0f32; 2048]; let yr = [0.0f32; 2048]; let yi = [0.0f32; 2048]
+        for j in 0u64..BS_FFT {
+            // The sound is mirrored at both ends of the window.
+            let p = t * BS_HOP + j; let i = if p < BS_FFT / 2 { BS_FFT / 2 - p } else { p - BS_FFT / 2 }
+            if i >= len { i = 2 * (len - 1) - i }
+            xr[j] = mix[2 * i] * m.hann[j]; xi[j] = mix[2 * i + 1] * m.hann[j]
+        }
+        m.plan.run(mut xr, mut xi, mut yr, mut yi)
+        for b in 0u64..BS_FFT / 2 + 1 {
+            let c = (BS_FFT - b) % BS_FFT
+            o[4 * b] = 0.5f32 * (xr[b] + xr[c]); o[4 * b + 1] = 0.5f32 * (xi[b] - xi[c])
+            o[4 * b + 2] = 0.5f32 * (xi[b] + xi[c]); o[4 * b + 3] = 0.5f32 * (xr[c] - xr[b])
+        }
+    })
+    out
+}
+
+/// The spectra of `moments` as tokens, `[band][moment][256]`.
+fn BsRo.split(m: BsRo, spec: [f32], moments: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let x = std.Vec.filled<f32>(m.cuts() * moments * BS_DIM, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), moments * BS_DIM, { k: u64, mut part: [f32] =>
+        let wide = m.bands[k].wide; let a = std.Vec.filled<f32>(moments * wide, 0.0f32)
+        rms_norm(spec, m.bands[k].at, BS_ROW, moments, m.bands[k].norm.view_of(), BS_EPS, mut a.view_of_mut(), 0, wide)
+        m.bands[k].into.into(a.view_of(), moments, mut part)
+    })
+    x
+}
+
+/// All layers over the tokens, and the last norm.
+fn BsRo.think(m: BsRo, move y: std.Vec<f32>) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let tokens = y.len() / BS_DIM; let cuts = m.cuts(); let moments = tokens / cuts; let room = BsRoom.new(tokens)
+    for p in m.core { p.time.run(mut y.view_of_mut(), cuts, moments, false, m.rot.view_of(), mut room); p.band.run(mut y.view_of_mut(), moments, cuts, true, m.rot.view_of(), mut room) }
+    let out = std.Vec.filled<f32>(y.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), moments * BS_DIM, { k: u64, mut o: [f32] => rms_norm(y.view_of(), k * moments * BS_DIM, BS_DIM, moments, m.norm.view_of(), BS_EPS, mut o, 0, BS_DIM) })
+    out
+}
+
+/// Every stem's mask from tokens in the order `[band][moment][256]`: complex factors for the spectrum, `[stem][held][BS_ROW]`, where
+/// `held` is `bs_blocks(moments)` and whatever lies past the moments is zero.
+fn BsRo.masks(m: BsRo, x: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let cuts = m.cuts(); let moments = x.len() / cuts / BS_DIM; let blocks = bs_blocks(moments) / BLOCK
+    let out = std.Vec.filled<f32>(m.stems() * blocks * BLOCK * BS_ROW, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), BLOCK * BS_ROW, { q: u64, mut o: [f32] =>
+        let at = q % blocks * BLOCK; let rows = if moments - at < BLOCK { moments - at } else { BLOCK }
+        let u = std.Vec.filled<f32>(rows * BS_INNER, 0.0f32); let v = std.Vec.filled<f32>(rows * 2 * BS_ROW, 0.0f32); let g = std.Vec.filled<f32>(rows * BS_ROW, 0.0f32)
+        for n in 0u64..m.nets.len() {
+            if bs_stem(n / cuts) != q / blocks { continue }
+            let k = n % cuts; let b = m.bands[k]
+            m.nets[n].up.into(x[(k * moments + at) * BS_DIM..(k * moments + at + rows) * BS_DIM], rows, mut u.view_of_mut())
+            let i: u64 = 0
+            while i < u.len() { std.simd.f32x8.store_slice(vtanh(ld(u.view_of(), i)), mut u, i); i += 8 }
+            m.nets[n].out.into(u.view_of(), rows, mut v[0..rows * 2 * b.wide])
+            glu(v.view_of(), rows, b.wide, mut g.view_of_mut())
+            for t in 0u64..rows { let i: u64 = 0; while i < b.wide { let e = t * BS_ROW + b.at + i; std.simd.f32x8.store_slice(ld(o, e) + ld(g.view_of(), t * b.wide + i), mut o, e); i += 8 } }
+        }
+    })
+    out
+}
+
+/// `moments`, up to whole blocks.
+fn bs_blocks(moments: u64) -> u64 { (moments + BLOCK - 1) / BLOCK * BLOCK }
+
+/// Moments that `render` turns back in one go.
+const BS_BLOCK: u64 = 64
+
+/// Puts the masks on the spectra of `moments` and turns them back into sound, `[stem][frame][2]`. Both may hold more moments than that.
+pub fn BsRo.render(m: BsRo, spec: [f32], masks: [f32], moments: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let held = spec.len() / BS_ROW; let stems = masks.len() / spec.len(); let len = (moments - 1) * BS_HOP; let half = BS_FFT / 2; let blocks = (moments + BS_BLOCK - 1) / BS_BLOCK
+    // Each block of moments makes its own stretch of sound; the stretches overlap by three hops.
+    let size = 2 * (BS_BLOCK * BS_HOP + BS_FFT - BS_HOP); let raw = std.Vec.filled<f32>(stems * blocks * size, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut raw.view_of_mut(), size, { q: u64, mut o: [f32] =>
+        let xr = [0.0f32; 2048]; let xi = [0.0f32; 2048]; let yr = [0.0f32; 2048]; let yi = [0.0f32; 2048]; let s = q / blocks; let from = q % blocks * BS_BLOCK
+        for t in from..std.num.min(from + BS_BLOCK, moments) {
+            let z = spec[t * BS_ROW..(t + 1) * BS_ROW]; let k = masks[(s * held + t) * BS_ROW..(s * held + t + 1) * BS_ROW]
+            for b in 0u64..half + 1 {
+                let i = 4 * b
+                let lr = z[i] * k[i] - z[i + 1] * k[i + 1]; let li = z[i] * k[i + 1] + z[i + 1] * k[i]
+                let rr = z[i + 2] * k[i + 2] - z[i + 3] * k[i + 3]; let ri = z[i + 2] * k[i + 3] + z[i + 3] * k[i + 2]
+                if b == 0 || b == half { xr[b] = lr; xi[b] = rr } else {
+                    xr[b] = lr - ri; xi[b] = li + rr
+                    xr[BS_FFT - b] = lr + ri; xi[BS_FFT - b] = rr - li
+                }
+            }
+            m.plan.run(mut xi, mut xr, mut yi, mut yr)
+            let at = 2 * (t - from) * BS_HOP
+            for j in 0u64..BS_FFT { o[at + 2 * j] += xr[j] * m.hann[j]; o[at + 2 * j + 1] += xi[j] * m.hann[j] }
+        }
+    })
+    // What the overlapping squared windows add up to; fewer of them meet near the ends.
+    let env = std.Vec.filled<f32>(len + BS_FFT, 0.0f32)
+    for t in 0u64..moments { for j in 0u64..BS_FFT { env[t * BS_HOP + j] += m.hann[j] * m.hann[j] } }
+    let out = std.Vec.filled<f32>(stems * 2 * len, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), 2 * len, { s: u64, mut o: [f32] =>
+        for q in 0u64..blocks {
+            let r = raw[(s * blocks + q) * size..(s * blocks + q + 1) * size]; let at = q * BS_BLOCK * BS_HOP
+            for i in 0u64..size / 2 { let p = at + i; if p >= half && p - half < len { o[2 * (p - half)] += r[2 * i]; o[2 * (p - half) + 1] += r[2 * i + 1] } }
+        }
+        for i in 0u64..len { let g = 1.0f32 / (env[i + half] * BS_FFT.to_f32()); o[2 * i] = o[2 * i] * g; o[2 * i + 1] = o[2 * i + 1] * g }
+    })
+    out
+}
+
+/// Splits one window of interleaved stereo into `[stem][frame][2]`: bass, drums, other and vocals, or vocals alone.
+pub fn BsRo.separate(m: BsRo, mix: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let moments = mix.len() / 2 / BS_HOP + 1; let spec = m.spectrum(mix, bs_blocks(moments))
+    let x = m.think(m.split(spec.view_of(), moments))
+    let masks = m.masks(x.view_of())
+    m.render(spec.view_of(), masks.view_of(), moments)
+}
+
+/// The song's way through windows of `size` frames, `size / overlap` apart. A song shorter than that is one window of its own length.
+pub fn bs_blend(frames: u64, stems: u64, size: u64, overlap: u64, flips: bool) -> Blend {
+    let whole = (frames + BS_HOP - 1) / BS_HOP * BS_HOP
+    let n = if whole >= size { size } else if whole < BS_FFT { BS_FFT } else { whole }
+    let fade = std.Vec.with_capacity<f32>(n)
+    for i in 0u64..n { fade.push((0.54 - 0.46 * (TAU * i.to_f64() / (n - 1).to_f64()).cos()).to_f32()) }
+    Blend.over(frames, stems, n / overlap, flips, move fade)
+}

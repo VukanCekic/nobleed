@@ -1,0 +1,178 @@
+namespace nobleed
+
+pub const RATE: u64 = 44100
+/// HTDemucs always looks at 7.8 seconds at a time.
+pub const SEGMENT: u64 = 343980
+pub const FRAMES: u64 = 336
+pub const STEMS: u64 = 4
+
+struct Encoder { conv: Lin, r0: Residual, r1: Residual, mix: Lin }
+struct Decoder { ctx: Lin, r0: Residual, r1: Residual, up: Lin }
+
+pub struct Model {
+    fft: Fft, enc: std.Vec<Encoder>, tenc: std.Vec<Encoder>, dec: std.Vec<Decoder>, tdec: std.Vec<Decoder>,
+    bin_emb: std.Vec<f32>, up_f: Lin, up_t: Lin, down_f: Lin, down_t: Lin, in_f: Norm, in_t: Norm,
+    pos_f: std.Vec<f32>, pos_t: std.Vec<f32>, freq: std.Vec<Block>, time: std.Vec<Block>,
+}
+
+fn chans(level: u64) -> u64 { 48u64 << level }
+
+fn load_encoder(c: Checkpoint, name: str, level: u64, input: u64) -> Encoder fails { ModelError } {
+    let ch = chans(level); let from = if level == 0 { input } else { ch / 2 }
+    Encoder {
+        conv: Lin.conv(c, "${name}.conv", from, ch, 8)?, r0: Residual.load(c, "${name}.dconv.layers.0", ch, 1)?,
+        r1: Residual.load(c, "${name}.dconv.layers.1", ch, 2)?, mix: Lin.conv(c, "${name}.rewrite", ch, 2 * ch, 1)?,
+    }
+}
+
+fn load_decoder(c: Checkpoint, name: str, level: u64, output: u64, cross: bool) -> Decoder fails { ModelError } {
+    let ch = chans(level); let to = if level == 0 { output } else { ch / 2 }
+    Decoder {
+        ctx: if cross { Lin.conv33(c, "${name}.rewrite", ch, 2 * ch)? } else { Lin.conv(c, "${name}.rewrite", ch, 2 * ch, 3)? },
+        r0: Residual.load(c, "${name}.dconv.layers.0", ch, 1)?, r1: Residual.load(c, "${name}.dconv.layers.1", ch, 2)?,
+        up: Lin.up(c, "${name}.conv_tr", ch, to)?,
+    }
+}
+
+const LN10K: f64 = 9.210340371976184
+
+pub fn Model.load(c: Checkpoint) -> Model fails { ModelError } {
+    let enc = std.Vec.new<Encoder>(); let tenc = std.Vec.new<Encoder>(); let dec = std.Vec.new<Decoder>(); let tdec = std.Vec.new<Decoder>()
+    let freq = std.Vec.new<Block>(); let time = std.Vec.new<Block>()
+    for i in 0u64..4 {
+        enc.push(load_encoder(c, "encoder.${i}", i, 4)?); tenc.push(load_encoder(c, "tencoder.${i}", i, 2)?)
+        dec.push(load_decoder(c, "decoder.${i}", 3 - i, 16, true)?); tdec.push(load_decoder(c, "tdecoder.${i}", 3 - i, 8, false)?)
+    }
+    for i in 0u64..5 {
+        freq.push(Block.load(c, "crosstransformer.layers.${i}", i % 2 == 1)?); time.push(Block.load(c, "crosstransformer.layers_t.${i}", i % 2 == 1)?)
+    }
+    let emb = c.tensor("freq_emb.embedding.weight", 512 * 48)?
+    for i in 0u64..emb.len() { emb[i] = emb[i] * 2.0f32 }   // embedding scale 10, mixed in at 0.2
+    let pf = std.Vec.new<f32>()
+    for t in 0u64..FRAMES { for f in 0u64..8 {
+        for h in 0u64..2 { for i in 0u64..128 {
+            let a = (if h == 0 { t } else { f }).to_f64() * (-(2 * i).to_f64() * LN10K / 256.0).exp()
+            pf.push(a.sin().to_f32()); pf.push(a.cos().to_f32())
+        } }
+    } }
+    let pt = std.Vec.new<f32>()
+    for t in 0u64..1344 {
+        for i in 0u64..256 { pt.push((t.to_f64() * (-i.to_f64() * LN10K / 255.0).exp()).cos().to_f32()) }
+        for i in 0u64..256 { pt.push((t.to_f64() * (-i.to_f64() * LN10K / 255.0).exp()).sin().to_f32()) }
+    }
+    Model {
+        fft: Fft.new(), enc: move enc, tenc: move tenc, dec: move dec, tdec: move tdec, bin_emb: move emb,
+        up_f: Lin.conv(c, "channel_upsampler", 384, 512, 1)?, up_t: Lin.conv(c, "channel_upsampler_t", 384, 512, 1)?,
+        down_f: Lin.conv(c, "channel_downsampler", 512, 384, 1)?, down_t: Lin.conv(c, "channel_downsampler_t", 512, 384, 1)?,
+        in_f: Norm.load(c, "crosstransformer.norm_in")?, in_t: Norm.load(c, "crosstransformer.norm_in_t")?,
+        pos_f: move pf, pos_t: move pt, freq: move freq, time: move time,
+    }
+}
+
+/// `x * w + b`, spread over the workers.
+fn linear(x: [f32], rows: u64, l: Lin) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let n = l.w.n; let k = l.w.k
+    let y = std.Vec.filled<f32>(rows * n, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), 96 * n, { ci: u64, mut part: [f32] =>
+        fill_rows(mut part, 0, part.len() / n, l.b.view_of())
+        mul(x, ci * 96 * k, k, part.len() / n, l.w, mut part, 0, n)
+    })
+    y
+}
+
+fn embed(x: [f32], rows: u64, n: Norm, pos: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let y = std.Vec.filled<f32>(rows * DIM, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), 96 * DIM, { ci: u64, mut part: [f32] =>
+        layer_norm(x, ci * 96, part.len() / DIM, n, mut part)
+        for i in 0u64..part.len() { part[i] += pos[ci * 96 * DIM + i] }
+    })
+    y
+}
+
+/// Mean and standard deviation (n - 1), then `(x - mean) / (1e-5 + std)` in place.
+fn standardise(mut x: std.Vec<f32>) -> (f32, f32) needs { std.tasks.Tasks } {
+    let n = x.len()
+    let v = x.view_of()
+    let acc = std.Vec.filled<f64>((n + 65535) / 65536 * 2, 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut acc.view_of_mut(), 2, { ci: u64, mut part: [f64] =>
+        let to = if (ci + 1) * 65536 < n { (ci + 1) * 65536 } else { n }
+        let a: f64 = 0.0; let b: f64 = 0.0
+        for i in ci * 65536..to { let y = v[i].to_f64(); a += y; b += y * y }
+        part[0] = a; part[1] = b
+    })
+    let a: f64 = 0.0; let b: f64 = 0.0
+    for i in 0u64..acc.len() / 2 { a += acc[2 * i]; b += acc[2 * i + 1] }
+    let mean = a / n.to_f64()
+    let sd = ((b - a * mean) / (n - 1).to_f64()).sqrt()
+    let m = mean.to_f32(); let k = (1.0 / (0.00001 + sd)).to_f32()
+    std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), 65536, { _c: u64, mut part: [f32] =>
+        for i in 0u64..part.len() { part[i] = (part[i] - m) * k }
+    })
+    (m, sd.to_f32())
+}
+
+/// Splits one segment of interleaved stereo (`2 * SEGMENT` floats). The result holds the four stems
+/// one after another, each interleaved stereo, in the order drums, bass, other, vocals.
+pub fn Model.separate(m: Model, mix: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let x = m.fft.forward(mix, SEGMENT, FRAMES)
+    let xt = mix.to_vec()
+    let (mean, sd) = standardise(mut x)
+    let (mean_t, sd_t) = standardise(mut xt)
+    let skips = std.Vec.new<std.Vec<f32>>(); let skips_t = std.Vec.new<std.Vec<f32>>()
+    let n = BINS; let nt = SEGMENT
+    let lens = std.Vec.new<u64>()
+    for i in 0u64..4 {
+        let c = chans(i)
+        let y = down(x.view_of(), FRAMES, n, if i == 0 { 4u64 } else { c / 2 }, m.enc[i].conv)
+        n = n / 4
+        m.enc[i].r0.apply(mut y, FRAMES * n, n, c); m.enc[i].r1.apply(mut y, FRAMES * n, n, c)
+        x = mix_channels(y.view_of(), FRAMES * n, c, m.enc[i].mix)
+        if i == 0 {
+            std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), 512 * 48, { _c: u64, mut part: [f32] =>
+                for q in 0u64..part.len() { part[q] += m.bin_emb[q] }
+            })
+        }
+        lens.push(nt)
+        let yt = down(xt.view_of(), 1, nt, if i == 0 { 2u64 } else { c / 2 }, m.tenc[i].conv)
+        nt = (nt + 3) / 4
+        m.tenc[i].r0.apply(mut yt, nt, 1, c); m.tenc[i].r1.apply(mut yt, nt, 1, c)
+        xt = mix_channels(yt.view_of(), nt, c, m.tenc[i].mix)
+        skips.push(x.clone()); skips_t.push(xt.clone())
+    }
+    let f = embed(linear(x.view_of(), FRAMES * n, m.up_f).view_of(), FRAMES * n, m.in_f, m.pos_f.view_of())
+    let t = embed(linear(xt.view_of(), nt, m.up_t).view_of(), nt, m.in_t, m.pos_t.view_of())
+    for i in 0u64..5 {
+        if m.freq[i].cross {
+            let g = m.freq[i].run(f.view_of(), FRAMES * n, t.view_of(), nt)
+            t = m.time[i].run(t.view_of(), nt, f.view_of(), FRAMES * n)
+            f = move g
+        } else {
+            f = m.freq[i].run(f.view_of(), FRAMES * n, f.view_of(), FRAMES * n)
+            t = m.time[i].run(t.view_of(), nt, t.view_of(), nt)
+        }
+    }
+    x = linear(f.view_of(), FRAMES * n, m.down_f)
+    xt = linear(t.view_of(), nt, m.down_t)
+    for i in 0u64..4 {
+        let c = chans(3 - i)
+        add_into(mut x, skips[3 - i].view_of(), FRAMES * n * c)
+        let y = context(x.view_of(), FRAMES, n, c, m.dec[i].ctx, true)
+        m.dec[i].r0.apply(mut y, FRAMES * n, n, c); m.dec[i].r1.apply(mut y, FRAMES * n, n, c)
+        x = up(y.view_of(), FRAMES, n, c, m.dec[i].up, i == 3)
+        n = n * 4
+        add_into(mut xt, skips_t[3 - i].view_of(), nt * c)
+        let yt = context(xt.view_of(), 1, nt, c, m.tdec[i].ctx, false)
+        m.tdec[i].r0.apply(mut yt, nt, 1, c); m.tdec[i].r1.apply(mut yt, nt, 1, c)
+        xt = up(yt.view_of(), 1, nt, c, m.tdec[i].up, i == 3)
+        nt = lens[3 - i]
+    }
+    let out = std.Vec.filled<f32>(STEMS * 2 * SEGMENT, 0.0f32)
+    let xv = x.view_of(); let tv = xt.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), 2 * SEGMENT, { s: u64, mut part: [f32] =>
+        m.fft.inverse(xv, STEMS, s, sd, mean, SEGMENT, FRAMES, mut part)
+        for i in 0u64..SEGMENT {
+            part[2 * i] += tv[8 * i + 2 * s] * sd_t + mean_t; part[2 * i + 1] += tv[8 * i + 2 * s + 1] * sd_t + mean_t
+        }
+    })
+    out
+}

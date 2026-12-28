@@ -1,0 +1,69 @@
+namespace nobleed
+
+test "tanh is right to the last bits" {
+    for i in 0u64..4001 {
+        let x = (i.to_f32() - 2000.0f32) * 0.005f32; let y = std.simd.f32x8.lane(vtanh(all(x)), 3).to_f64(); let w = x.to_f64().tanh()
+        assert (y - w).abs() <= 0.0000003 * w.abs()
+    }
+}
+
+/// The transforms alone, without a model.
+fn hollow() -> BsRo {
+    let hann = std.Vec.with_capacity<f32>(BS_FFT); for i in 0u64..BS_FFT { hann.push((0.5 - 0.5 * (TAU * i.to_f64() / BS_FFT.to_f64()).cos()).to_f32()) }
+    BsRo { plan: Plan.new(BS_FFT), hann: move hann, rot: std.Vec.new<f32>(), bands: std.Vec.new<BsBand>(), core: std.Vec.new<BsPair>(), norm: std.Vec.new<f32>(), nets: std.Vec.new<BsNet>() }
+}
+
+test "a window comes back from its spectra, and masks turn and scale it" {
+    provide { std.tasks.PoolTasks } {
+        let m = hollow(); let len: u64 = 150 * BS_HOP; let mix = std.Vec.with_capacity<f32>(2 * len)
+        for i in 0u64..2 * len { mix.push((i * 7919 % 100003).to_f32() / 100003.0f32 - 0.5f32) }
+        let real = len / BS_HOP + 1; let moments = real + 5; let spec = m.spectrum(mix.view_of(), moments)
+        assert spec.len() == moments * BS_ROW
+        // Bass as it is, drums half as loud, other upside down, no vocals.
+        let masks = std.Vec.filled<f32>(4 * moments * BS_ROW, 0.0f32); let gain = [1.0f32, 0.5f32, -1.0f32, 0.0f32]
+        for i in 0u64..masks.len() { if i % 2 == 0 { masks[i] = gain[i / (moments * BS_ROW)] } }
+        let out = m.render(spec.view_of(), masks.view_of(), real)
+        for s in 0u64..4 { for i in 0u64..2 * len { assert (out[s * 2 * len + i] - gain[s] * mix[i]).abs() < 0.000002f32 } }
+    }
+}
+
+test "short songs get one window of their own, long ones the size asked for" {
+    assert bs_blend(100, 4, BS_WINDOW, 2, false).size == 2048 && bs_blend(100, 4, BS_WINDOW, 2, false).total == 1
+    assert bs_blend(44100, 4, BS_WINDOW, 2, false).size == 44544 && bs_blend(44100, 4, BS_WINDOW, 2, false).total == 1
+    let b = bs_blend(5516910, 4, BS_WINDOW, 2, false)
+    assert b.size == BS_WINDOW && b.hop == BS_WINDOW / 2 && b.total == 18 && b.start(17) == 5516910 - BS_WINDOW
+    let c = bs_blend(5516910, 1, BS_WINDOW, 8, true); assert c.hop == BS_WINDOW / 8 && c.total == 3 * 68 && c.start(5) == c.hop && c.start(203) == 5516910 - BS_WINDOW
+}
+
+fn noisy(n: u64, step: u64) -> std.Vec<f32> { std.Vec.from_fn(n, { i: u64 => ((i * step + 13) % 100003).to_f32() / 50000.0f32 - 1.0f32 }) }
+
+/// A layer of `k` inputs and `n` outputs that neither grows nor shrinks what goes through it by much.
+fn some_lin(k: u64, n: u64, step: u64) -> Lin {
+    let w = noisy(k * n, step); let s = 1.7f32 / k.to_f32().sqrt()
+    for i in 0u64..k * n { w[i] = w[i] * s }
+    Lin { w: pack(w.view_of(), k, n), b: std.Vec.filled<f32>(n, 0.0f32) }
+}
+
+test "a layer gives the same whichever way its tokens lie, and nearly the same in 16 bits" {
+    provide { std.tasks.PoolTasks } {
+        let scale = noisy(BS_DIM, 17); for i in 0u64..BS_DIM { scale[i] = scale[i] * 0.3f32 + 1.0f32 }
+        let ask = some_lin(BS_DIM, BS_ASK, 7919)
+        // Keys carry 1 / sqrt(64), as in a real model.
+        for i in BS_WIDE * BS_DIM..2 * BS_WIDE * BS_DIM { ask.w.data[i] = ask.w.data[i] * 0.125f32 }
+        let l = BsXf { n1: scale.clone(), n2: move scale, ask: move ask, out: some_lin(BS_WIDE, BS_DIM, 104729), up: some_lin(BS_DIM, BS_INNER, 611953), down: some_lin(BS_INNER, BS_DIM, 15485863) }
+        let half = l.halved(); let rot = bs_rotary(std.Vec.from_fn(BS_HEAD / 2, { i: u64 => 1.0f32 / (i + 1).to_f32() }).view_of(), 300)
+        // Sequences shared out by head, and sequences taken whole.
+        for size in [(3u64, 300u64), (50u64, 21u64)] {
+            let (seqs, len) = size; let x = noisy(seqs * len * BS_DIM, 7919); let room = BsRoom.new(seqs * len)
+            let y = x.clone(); l.run(mut y.view_of_mut(), seqs, len, false, rot.view_of(), mut room)
+            let turned = std.Vec.filled<f32>(x.len(), 0.0f32)
+            for s in 0u64..seqs { for i in 0u64..len { for j in 0u64..BS_DIM { turned[(i * seqs + s) * BS_DIM + j] = x[(s * len + i) * BS_DIM + j] } } }
+            l.run(mut turned.view_of_mut(), seqs, len, true, rot.view_of(), mut room)
+            for s in 0u64..seqs { for i in 0u64..len { for j in 0u64..BS_DIM { assert turned[(i * seqs + s) * BS_DIM + j] == y[(s * len + i) * BS_DIM + j] } } }
+            let z = x.clone(); half.run(mut z.view_of_mut(), seqs, len, false, rot.view_of(), mut room)
+            let off: f64 = 0.0; let all: f64 = 0.0
+            for i in 0u64..x.len() { let d = (z[i] - y[i]).to_f64(); let w = (y[i] - x[i]).to_f64(); off += d * d; all += w * w }
+            assert all > 0.0 && off < all * 0.000001
+        }
+    }
+}

@@ -1,0 +1,341 @@
+namespace nobleed.gpu
+
+// The transformer half of SubRoFormer on the card. It follows `subro.blood` step by step; sound still turns into tiles
+// and back on the processor. Rows are `[band][time]` or `[time][band]`, as there. On cards with matrix units the
+// `Engine.quick_` versions run instead; weights and layers' inputs are then rounded to half precision.
+
+const BANDS: u64 = 128
+const PADDED: u64 = 204
+const MOMENTS: u64 = 201
+const STEPS: u64 = 51
+const DEEP: u64 = 576
+const TD: u64 = 128
+const TW: u64 = 344
+/// Rows before and after four moments become one step.
+const FINE: u64 = 26112
+const COARSE: u64 = 6528
+
+/// Samples a band has in a window, and the floats all outputs' lines take.
+const SLOW: u64 = 1600
+const LINES: u64 = 3276800
+
+/// Memory on the card: address and length.
+@derive(Copy)
+pub struct Buf { at: u64, n: u64 }
+
+struct Kernels { matmul: u64, norm: u64, gate: u64, add: u64, turn: u64, attend: u64, blur: u64, regain: u64, mask: u64, lay: u64, attend_long: u64, bend: u64, share: u64 }
+
+/// BS-Roformer's kernels for matrix units.
+struct Swiftly { ready: u64, plain: u64, ask: u64, hear: u64, join: u64, bend: u64, share: u64 }
+
+/// The kernels for matrix units.
+struct Quick { weights: u64, mul: u64, mul_half: u64, level: u64, mul_add: u64, silu: u64, gelu: u64, silu_full: u64, norm: u64, attend: u64, attend_short: u64, fold: u64 }
+
+/// `w` holds the CPU's panels, or strips of halves on cards with matrix units.
+struct GLin { w: Buf, b: Buf, k: u64, n: u64 }
+struct GXf { d: u64, half: u64, n1: Buf, n2: Buf, nq: Buf, nk: Buf, qkv: GLin, out: GLin, gate: GLin, down: GLin }
+struct GMix { conv: Buf, cb: Buf, norm: Buf, gate: GLin, gamma: Buf, beta: Buf, down: GLin }
+struct GPair { time: GXf, band: GXf }
+
+/// Working memory, reused by every layer.
+struct Desk { a: Buf, q: Buf, k: Buf, kv: Buf, u: Buf, g: Buf }
+
+pub struct Engine { card: Card, run: Kernels, quick: Quick, swift: Swiftly, units: bool, desk: Desk, rot: Buf }
+
+/// `full` keeps to full precision even if the card has matrix units. `long` is for BS-Roformer, whose
+/// working memory comes with the model.
+pub fn Engine.open(full: bool, long: bool) -> Engine needs { Cuda, WinLoad, UnixLoad, Heap } fails { CardError } {
+    let c = Card.open()?
+    errdefer c.close()
+    let run = Kernels {
+        matmul: c.kernel(c"k_matmul")?, norm: c.kernel(c"k_norm")?, gate: c.kernel(c"k_gate")?, add: c.kernel(c"k_add")?,
+        turn: c.kernel(c"k_turn")?, attend: c.kernel(c"k_attend")?, blur: c.kernel(c"k_blur")?, regain: c.kernel(c"k_regain")?,
+        mask: c.kernel(c"k_mask")?, lay: c.kernel(c"k_lay")?, attend_long: c.kernel(c"k_attend_long")?, bend: c.kernel(c"k_bend")?, share: c.kernel(c"k_share")?,
+    }
+    let quick = Quick {
+        weights: c.quick(c"t_weights")?, mul: c.quick(c"t_mul")?, mul_half: c.quick(c"t_mul_half")?, level: c.quick(c"t_level")?, mul_add: c.quick(c"t_mul_add")?, silu: c.quick(c"t_silu")?, gelu: c.quick(c"t_gelu")?,
+        silu_full: c.quick(c"t_silu_full")?, norm: c.quick(c"t_norm")?, attend: c.quick(c"t_attend")?, attend_short: c.quick(c"t_attend_short")?, fold: c.quick(c"t_fold")?,
+    }
+    let swift = Swiftly {
+        ready: c.quick(c"t_ready")?, plain: c.quick(c"t_plain")?, ask: c.quick(c"t_ask")?, hear: c.quick(c"t_hear")?, join: c.quick(c"t_join")?, bend: c.quick(c"t_bend")?, share: c.quick(c"t_share")?,
+    }
+    let units = c.fast != 0 && !full
+    let desk = if long { c.long_desk()? } else { Desk {
+        a: c.buf(COARSE * DEEP)?, q: c.buf(COARSE * DEEP)?, k: c.buf(COARSE * DEEP)?, kv: c.buf(FINE * 512)?, u: c.buf(COARSE * 3072)?, g: c.buf(FINE * 384)?,
+    } }
+    let rot = c.hold(nobleed.rotary(256).view_of())?
+    Engine { card: move c, run: move run, quick: move quick, swift: move swift, units: units, desk: move desk, rot: rot }
+}
+
+/// Frees the card. Nothing may use `e` or what it holds afterwards.
+pub fn Engine.close(e: Engine) needs { Cuda, Heap } { e.card.close() }
+
+fn Card.buf(c: Card, n: u64) -> Buf needs { Cuda } fails { CardError } { Buf { at: c.room(n)?, n: n } }
+fn Card.hold(c: Card, x: [f32]) -> Buf needs { Cuda } fails { CardError } { Buf { at: c.keep(x)?, n: x.len() } }
+
+fn Engine.lin(e: Engine, l: nobleed.Lin) -> GLin needs { Cuda, std.Unsafe } fails { CardError } { e.strips(l, false)? }
+
+/// A layer whose second half of outputs gates the first.
+fn Engine.pairs(e: Engine, l: nobleed.Lin) -> GLin needs { Cuda, std.Unsafe } fails { CardError } { e.strips(l, true)? }
+
+fn Engine.strips(e: Engine, l: nobleed.Lin, pairs: bool) -> GLin needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let k = l.w.k; let n = l.w.n; let data = l.w.data.view_of()
+    if !e.units { return GLin { w: c.hold(data)?, b: c.hold(l.b.view_of())?, k: k, n: n } }
+    let words = weight_words(k, n); let w = c.buf(words)?
+    e.weigh(data, k, n, w, pairs)?
+    GLin { w: w, b: c.hold((if pairs { l.paired() } else { l.b.clone() }).view_of())?, k: k, n: n }
+}
+
+/// The CPU's panels, rearranged into `w`.
+fn Engine.weigh(e: Engine, data: [f32], k: u64, n: u64, w: Buf, pairs: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert data.len() <= e.desk.u.n && weight_words(k, n) <= w.n
+    e.card.put(e.desk.u.at, data)?
+    e.card.run(e.quick.weights, groups(weight_words(k, n)), 1, 128, 0, [e.desk.u.at, data.len(), w.at, w.n, k, n, if pairs { 1u64 } else { 0u64 }])?
+}
+
+/// Biases in the order in which `pairs` puts the outputs.
+fn nobleed.Lin.paired(l: nobleed.Lin) -> std.Vec<f32> { let n = l.w.n; let b = l.b.clone(); for i in 0u64..n { b[i] = l.b[i / 16 * 8 + i % 8 + i % 16 / 8 * (n / 2)] }; b }
+
+fn Engine.xf(e: Engine, l: nobleed.Xf) -> GXf needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card
+    GXf {
+        d: l.d, half: l.half, n1: c.hold(l.n1.view_of())?, n2: c.hold(l.n2.view_of())?, nq: c.hold(l.nq.view_of())?, nk: c.hold(l.nk.view_of())?,
+        qkv: e.lin(l.qkv)?, out: e.lin(l.out)?, gate: e.pairs(l.gate)?, down: e.lin(l.down)?,
+    }
+}
+
+fn Engine.mix(e: Engine, l: nobleed.TimeMix) -> GMix needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card
+    GMix {
+        conv: c.hold(l.conv.view_of())?, cb: c.hold(l.cb.view_of())?, norm: c.hold(l.norm.view_of())?, gate: e.pairs(l.gate)?,
+        gamma: c.hold(l.gamma.view_of())?, beta: c.hold(l.beta.view_of())?, down: e.lin(l.down)?,
+    }
+}
+
+/// Enough groups of 128 threads for `n` of them.
+fn groups(n: u64) -> u64 { (n + 127) / 128 }
+
+fn Engine.mul(e: Engine, l: GLin, x: Buf, rows: u64, out: Buf) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert rows * l.k <= x.n && rows * l.n <= out.n
+    e.card.run(e.run.matmul, (l.n + COLS - 1) / COLS, (rows + ROWS - 1) / ROWS, 128, NEAR_MUL, [x.at, x.n, l.w.at, l.w.n, l.b.at, l.b.n, out.at, out.n, rows, l.k, l.n])?
+}
+
+fn Engine.norm(e: Engine, x: Buf, scale: Buf, out: Buf, rows: u64, from: u64, stride: u64, to: u64, step: u64, fine: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert from + (rows - 1) * stride + scale.n <= x.n && to + (rows - 1) * step + scale.n <= out.n
+    e.card.run(e.run.norm, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, NEAR_NORM, [x.at, x.n, scale.at, scale.n, out.at, out.n, rows, scale.n, from, stride, to, step, fine])?
+}
+
+fn Engine.gated(e: Engine, x: Buf, out: Buf, half: u64, rows: u64, gelu: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert 2 * rows * half <= x.n && rows * half <= out.n
+    e.card.run(e.run.gate, groups(rows * half / 8), 1, 128, 0, [x.at, x.n, out.at, out.n, half, rows * half, if gelu { 1u64 } else { 0u64 }])?
+}
+
+fn Engine.add(e: Engine, y: Buf, x: Buf, n: u64) needs { Cuda, std.Unsafe } fails { CardError } { assert n <= y.n && n <= x.n; e.card.run(e.run.add, groups(n / 8), 1, 128, 0, [y.at, y.n, x.at, x.n, n])? }
+
+/// `out[s][i] = x[i][s]`
+fn Engine.turn(e: Engine, x: Buf, out: Buf, seqs: u64, len: u64, d: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert seqs * len * d <= x.n && seqs * len * d <= out.n
+    e.card.run(e.run.turn, groups(seqs * len * d / 8), 1, 128, 0, [x.at, x.n, out.at, out.n, seqs, len, d])?
+}
+
+/// The matrix units' multiplies; `x` holds patches of halves.
+fn Engine.units(e: Engine, kernel: u64, l: GLin, x: Buf, rows: u64, out: Buf) needs { Cuda, std.Unsafe } fails { CardError } { e.units_across(kernel, l, x, rows, out, 1, rows)? }
+
+/// The same for rows of `x` that lie as `[seqs][len]`, but as `[len][seqs]` in `out`. Only `mul_add` does that.
+fn Engine.units_across(e: Engine, kernel: u64, l: GLin, x: Buf, rows: u64, out: Buf, seqs: u64, len: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert seqs * len == rows && (seqs == 1 || kernel == e.quick.mul_add)
+    // Gated layers put out half as many numbers, and all but one kind of them as halves.
+    let share: u64 = if kernel == e.quick.silu || kernel == e.quick.gelu { 4 } else if kernel == e.quick.silu_full || kernel == e.quick.mul_half { 2 } else { 1 }
+    let (tall, wide) = if kernel == e.quick.mul_add { (SLIM_TALL, SLIM) } else { (TALL, WIDE) }
+    assert rows % 16 == 0 && rows * ((l.k + 15) / 16) * 8 <= x.n && rows * l.n / share <= out.n
+    e.card.run(kernel, (l.n + wide - 1) / wide, (rows + tall - 1) / tall, tall * wide / 64, 0, [x.at, x.n, l.w.at, l.w.n, l.b.at, l.b.n, out.at, out.n, rows, l.k, l.n, seqs, len])?
+}
+
+/// `k_norm` into patches; rows of the result are `step` wide and filled from column `to`.
+fn Engine.quick_norm(e: Engine, x: Buf, scale: Buf, out: Buf, rows: u64, to: u64, step: u64, fine: u64) needs { Cuda, std.Unsafe } fails { CardError } { e.norm_across(x, scale, out, 1, rows, to, step, fine)? }
+
+/// The same for an `x` that lies as `[len][seqs]`; the result is `[seqs][len]`.
+fn Engine.norm_across(e: Engine, x: Buf, scale: Buf, out: Buf, seqs: u64, len: u64, to: u64, step: u64, fine: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    // `t_norm` holds a row in 8 threads of 72 numbers.
+    let rows = seqs * len; assert scale.n <= 576
+    assert rows * scale.n <= x.n && to + scale.n <= step && step % 16 == 0 && rows % 16 == 0 && rows * step / 2 <= out.n
+    e.card.run(e.quick.norm, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, NEAR_NORM, [x.at, x.n, scale.at, scale.n, out.at, out.n, rows, scale.n, seqs, len, to, step, fine])?
+}
+
+fn Engine.folded(e: Engine, x: Buf, out: Buf, rows: u64, k: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert rows % 16 == 0 && rows * k <= x.n && rows * ((k + 15) / 16) * 8 <= out.n
+    e.card.run(e.quick.fold, groups(rows * k / 8), 1, 128, 0, [x.at, x.n, out.at, out.n, rows * k, k])?
+}
+
+/// `cross` says that `y` lies as `[len][seqs]`.
+fn Engine.quick_layer(e: Engine, l: GXf, y: Buf, seqs: u64, len: u64, cross: bool) needs { Cuda, std.Unsafe } fails { CardError } {
+    let s = e.desk; let rows = seqs * len; let d = l.d; let u = e.quick
+    // Only attention cares which rows make a sequence, so only its way in and out goes across.
+    let (hold, run) = if cross { (seqs, len) } else { (1u64, rows) }
+    e.norm_across(y, l.n1, s.a, hold, run, 0, d, 0)?
+    e.units(u.mul_half, l.qkv, s.a, rows, s.kv)?
+    assert rows * 3 * d / 2 <= s.kv.n && 2 * rows <= s.q.n && rows * d / 2 <= s.a.n && l.nq.n == d && l.nk.n == d
+    e.card.run(u.level, (rows + NORM_ROWS - 1) / NORM_ROWS, 1, 128, 2 * NEAR_NORM, [s.kv.at, s.kv.n, s.q.at, s.q.n, rows, d])?
+    let short = len <= 64
+    e.card.run(if short { u.attend_short } else { u.attend }, d / 32, seqs, if short { 64 } else { 128 }, if short { NEAR_HEAR / 2 } else { NEAR_HEAR }, [s.kv.at, s.kv.n, s.q.at, s.q.n, l.nq.at, l.nq.n, l.nk.at, l.nk.n, e.rot.at, e.rot.n, s.a.at, s.a.n, len, d])?
+    e.units_across(u.mul_add, l.out, s.a, rows, y, hold, run)?
+    e.quick_norm(y, l.n2, s.a, rows, 0, d, 0)?
+    e.units(u.silu, l.gate, s.a, rows, s.g)?
+    e.units(u.mul_add, l.down, s.g, rows, y)?
+}
+
+/// One layer, in place on `[seqs][len]`.
+fn Engine.layer(e: Engine, l: GXf, y: Buf, seqs: u64, len: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    if e.units { return e.quick_layer(l, y, seqs, len, false)? }
+    let s = e.desk; let rows = seqs * len; let d = l.d
+    e.norm(y, l.n1, s.a, rows, 0, d, 0, d, 0)?
+    e.mul(l.qkv, s.a, rows, s.kv)?
+    e.norm(s.kv, l.nq, s.q, rows, 0, 3 * d, 0, d, 0)?
+    e.norm(s.kv, l.nk, s.k, rows, d, 3 * d, 0, d, 0)?
+    e.card.run(e.run.attend, d / 32, seqs, 128, NEAR_ATTEND, [s.q.at, s.q.n, s.k.at, s.k.n, s.kv.at, s.kv.n, e.rot.at, e.rot.n, s.a.at, s.a.n, len, d])?
+    e.mul(l.out, s.a, rows, s.q)?
+    e.add(y, s.q, rows * d)?
+    e.norm(y, l.n2, s.a, rows, 0, d, 0, d, 0)?
+    e.mul(l.gate, s.a, rows, s.u)?
+    e.gated(s.u, s.g, l.half, rows, false)?
+    e.mul(l.down, s.g, rows, s.q)?
+    e.add(y, s.q, rows * d)?
+}
+
+/// The time mixer, in place on `[bands][len][128]`.
+fn Engine.mixed(e: Engine, l: GMix, x: Buf, bands: u64, len: u64) needs { Cuda, std.Unsafe } fails { CardError } {
+    let s = e.desk; let rows = bands * len
+    e.card.run(e.run.blur, groups(rows * 16), 1, 128, 0, [l.conv.at, l.conv.n, l.cb.at, l.cb.n, x.at, x.n, s.a.at, s.a.n, bands, len])?
+    let level = [s.g.at, s.g.n, l.gamma.at, l.gamma.n, l.beta.at, l.beta.n, len, TW, nobleed.TH]
+    if e.units {
+        e.quick_norm(s.a, l.norm, s.q, rows, 0, TD, 0)?
+        e.units(e.quick.silu_full, l.gate, s.q, rows, s.g)?
+        e.card.run(e.run.regain, bands, 1, TW / 8, NEAR_REGAIN, level)?
+        e.folded(s.g, s.u, rows, TW)?
+        e.units(e.quick.mul_add, l.down, s.u, rows, x)?
+        return
+    }
+    e.norm(s.a, l.norm, s.q, rows, 0, TD, 0, TD, 0)?
+    e.mul(l.gate, s.q, rows, s.u)?
+    e.gated(s.u, s.g, TW, rows, false)?
+    e.card.run(e.run.regain, bands, 1, TW / 8, NEAR_REGAIN, level)?
+    e.mul(l.down, s.g, rows, s.a)?
+    e.add(x, s.a, rows * TD)?
+}
+
+/// What a window brings and leaves. There are two, so that one can be filled or emptied while the card works on the other.
+struct Side { x: Buf, lines: Buf, mark: u64 }
+
+fn Engine.side(e: Engine) -> Side needs { Cuda } fails { CardError } { Side { x: e.card.buf(FINE * TD)?, lines: e.card.buf(LINES)?, mark: e.card.mark()? } }
+
+pub struct GSubRo {
+    pre_t: GMix, pre_f: GXf, down: GLin, core: std.Vec<GPair>, up: GLin, nd: Buf, ne: Buf, join: GLin, joined: GLin,
+    post_t: GMix, post_f: GXf, heads: GLin, silu: bool,
+    sides: [Side; 2], s: Buf, t: Buf, y: Buf, z: Buf, c: Buf, masks: Buf,
+    to_time: Buf, zero: Buf, env: Buf, f: Buf, w: Buf,
+}
+
+/// Copies a model that was loaded with full weights to the card.
+pub fn Engine.model(e: Engine, m: nobleed.SubRo) -> GSubRo needs { Cuda, std.Unsafe } fails { CardError } {
+    let core = std.Vec.new<GPair>(); let c = e.card
+    for i in 0u64..m.core.len() { core.push(GPair { time: e.xf(m.core[i].time)?, band: e.xf(m.core[i].band)? }) }
+    GSubRo {
+        pre_t: e.mix(m.pre_t)?, pre_f: e.xf(m.pre_f)?, down: e.lin(m.down)?, core: move core, up: e.lin(m.up)?, nd: c.hold(m.nd.view_of())?, ne: c.hold(m.ne.view_of())?,
+        join: e.pairs(m.join)?, joined: e.lin(m.joined)?, post_t: e.mix(m.post_t)?, post_f: e.xf(m.post_f)?, heads: e.lin(m.heads)?, silu: m.silu,
+        sides: [e.side()?, e.side()?], s: c.buf(FINE * TD)?, t: c.buf(FINE * TD)?, y: c.buf(COARSE * DEEP)?, z: c.buf(COARSE * DEEP)?, c: c.buf(FINE * 2 * TD)?, masks: c.buf(FINE * 4 * TD)?,
+        to_time: c.hold(m.to_time.data.view_of())?, zero: c.hold(std.Vec.filled<f32>(64, 0.0f32).view_of())?, env: c.hold(m.hann.view_of())?,
+        f: c.buf(BANDS * 8 * MOMENTS * 64)?, w: c.buf(BANDS * 8 * MOMENTS * 64)?,
+    }
+}
+
+/// A plain layer on matrix units whose input is not folded yet; `room` is for that.
+fn Engine.through(e: Engine, l: GLin, x: Buf, room: Buf, rows: u64, out: Buf) needs { Cuda, std.Unsafe } fails { CardError } { e.folded(x, room, rows, l.k)?; e.units(e.quick.mul, l, room, rows, out)? }
+
+/// From the tiles of a window, in `t`, to its masks, `[band][moment][stem][128]`, left on the card in `masks`. On matrix units
+/// the masks keep all `PADDED` moments.
+fn Engine.listen(e: Engine, m: GSubRo) needs { Cuda, std.Unsafe } fails { CardError } {
+    if e.units { return e.quick_listen(m)? }
+    let s = e.desk; let x = m.w
+    e.mixed(m.pre_t, m.t, BANDS, PADDED)?
+    e.turn(m.t, m.s, PADDED, BANDS, TD)?
+    e.layer(m.pre_f, m.s, PADDED, BANDS)?
+    e.turn(m.s, m.t, BANDS, PADDED, TD)?
+    e.mul(m.down, m.t, COARSE, m.y)?
+    for i in 0u64..m.core.len() {
+        if i > 0 { e.turn(m.z, m.y, BANDS, STEPS, DEEP)? }
+        e.layer(m.core[i].time, m.y, BANDS, STEPS)?
+        e.turn(m.y, m.z, STEPS, BANDS, DEEP)?
+        e.layer(m.core[i].band, m.z, STEPS, BANDS)?
+    }
+    e.turn(m.z, m.y, BANDS, STEPS, DEEP)?
+    e.mul(m.up, m.y, COARSE, x)?
+    e.norm(x, m.nd, m.c, FINE, 0, TD, 0, 2 * TD, 1)?
+    e.norm(m.t, m.ne, m.c, FINE, 0, TD, TD, 2 * TD, 1)?
+    e.mul(m.join, m.c, FINE, s.u)?
+    e.gated(s.u, s.g, 2 * TD, FINE, !m.silu)?
+    e.mul(m.joined, s.g, FINE, s.a)?
+    e.add(x, s.a, FINE * TD)?
+    e.mixed(m.post_t, x, BANDS, PADDED)?
+    e.turn(x, m.s, PADDED, BANDS, TD)?
+    e.layer(m.post_f, m.s, PADDED, BANDS)?
+    e.turn(m.s, m.t, BANDS, MOMENTS, TD)?
+    e.mul(m.heads, m.t, BANDS * MOMENTS, m.masks)?
+}
+
+/// The same on matrix units, where everything stays in the order `[band][time]`.
+fn Engine.quick_listen(e: Engine, m: GSubRo) needs { Cuda, std.Unsafe } fails { CardError } {
+    let s = e.desk; let u = e.quick; let x = m.w
+    e.mixed(m.pre_t, m.t, BANDS, PADDED)?
+    e.quick_layer(m.pre_f, m.t, PADDED, BANDS, true)?
+    e.through(m.down, m.t, s.u, COARSE, m.y)?
+    for i in 0u64..m.core.len() {
+        e.quick_layer(m.core[i].time, m.y, BANDS, STEPS, false)?
+        e.quick_layer(m.core[i].band, m.y, STEPS, BANDS, true)?
+    }
+    e.through(m.up, m.y, s.a, COARSE, x)?
+    e.quick_norm(x, m.nd, m.c, FINE, 0, 2 * TD, 1)?
+    e.quick_norm(m.t, m.ne, m.c, FINE, TD, 2 * TD, 1)?
+    e.units(if m.silu { u.silu } else { u.gelu }, m.join, m.c, FINE, s.g)?
+    e.units(u.mul_add, m.joined, s.g, FINE, x)?
+    e.mixed(m.post_t, x, BANDS, PADDED)?
+    e.quick_layer(m.post_f, x, PADDED, BANDS, true)?
+    e.through(m.heads, x, s.a, FINE, m.masks)?
+}
+
+/// Queues the work on a window's tiles without waiting; `collect` fetches what comes of them.
+pub fn Engine.start(e: Engine, m: GSubRo, side: u64, feat: [f32]) needs { Cuda, std.Unsafe } fails { CardError } {
+    let c = e.card; let x = m.sides[side].x; let lines = m.sides[side].lines
+    assert feat.len() <= x.n
+    c.slip_in(x.at, feat)?
+    // `x` stays as it is for the masks.
+    c.run(e.run.turn, groups(FINE * TD / 8), 1, 128, 0, [x.at, x.n, m.t.at, m.t.n, 1, FINE, TD])?
+    e.listen(m)?
+    let rows = BANDS * 8 * MOMENTS
+    c.run(e.run.mask, groups(rows * 8), 1, 128, 0, [x.at, x.n, m.masks.at, m.masks.n, m.f.at, m.f.n, BANDS, PADDED, MOMENTS, if e.units { PADDED } else { MOMENTS }])?
+    c.run(e.run.matmul, 1, (rows + ROWS - 1) / ROWS, 128, NEAR_MUL, [m.f.at, m.f.n, m.to_time.at, m.to_time.n, m.zero.at, m.zero.n, m.w.at, m.w.n, rows, 64, 64])?
+    c.run(e.run.lay, groups(LINES / 8), 1, 128, 0, [m.w.at, m.w.n, m.env.at, m.env.n, lines.at, lines.n, BANDS, MOMENTS, SLOW])?
+    c.set(m.sides[side].mark)?
+    c.nudge()
+}
+
+pub fn Engine.collect(e: Engine, m: GSubRo, side: u64, mut lines: [f32]) needs { Cuda } fails { CardError } {
+    assert lines.len() <= m.sides[side].lines.n
+    e.card.reach(m.sides[side].mark)?
+    e.card.slip_out(mut lines, m.sides[side].lines.at)?
+}
+
+/// `split_windows` with the transformer on the card. The next window is queued before the one at work is done, and the
+/// processor prepares and finishes windows meanwhile.
+pub fn Engine.split(e: Engine, g: GSubRo, m: nobleed.SubRo, song: [f32], move b: nobleed.Blend, done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> needs { Cuda, std.Unsafe, std.tasks.Tasks } fails { CardError } {
+    let x = std.Vec.filled<f32>(2 * nobleed.WINDOW, 0.0f32); let lines = std.Vec.filled<f32>(LINES, 0.0f32)
+    // Whether the window before is at work.
+    let busy = false
+    for q in 0u64..b.total + 1 {
+        let loud = q < b.total && b.cut(song, q, mut x.view_of_mut())
+        if loud { let feat = m.tiles(x.view_of()); e.start(g, q % 2, feat.view_of())? }
+        if busy { e.collect(g, 1 - q % 2, mut lines.view_of_mut())?; let y = m.finish(lines.view_of(), 4); b.lay(q - 1, y.view_of()) }
+        if q > 0 { done(q, b.total) }
+        busy = loud
+    }
+    nobleed.Blend.done(move b)
+}

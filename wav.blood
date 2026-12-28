@@ -1,0 +1,130 @@
+namespace nobleed
+
+@derive(Show)
+pub enum AudioError { NotAWav, UnsupportedFormat { tag: u64, bits: u64 }, TooManyChannels { count: u64 }, UnsupportedRate { rate: u64 }, Empty }
+
+/// Interleaved stereo at `rate`.
+pub struct Audio { rate: u64, pcm: std.Vec<f32> }
+
+/// Reads 16-, 24- and 32-bit PCM and 32-bit float WAV, mono or stereo.
+pub fn read_wav(b: [u8]) -> Audio fails { AudioError } {
+    let n = b.len()
+    if n < 44 || le32(b, 0) != 0x46464952 || le32(b, 8) != 0x45564157 { fail AudioError.NotAWav }
+    let tag: u64 = 0; let ch: u64 = 0; let rate: u64 = 0; let bits: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= n {
+        let id = le32(b, at); let size = le32(b, at + 4); let body = at + 8
+        if id == 0x20746d66 && body + 16 <= n {
+            tag = le16(b, body); ch = le16(b, body + 2); rate = le32(b, body + 4); bits = le16(b, body + 14)
+            if tag == 0xfffe && size >= 26 && body + 26 <= n { tag = le16(b, body + 24) }
+        }
+        if id == 0x61746164 {
+            if ch == 0 { fail AudioError.NotAWav }
+            // Resampling needs memory in proportion to the rate; nonsense rates would ask for all of it.
+            if rate < 8000 || rate > 384000 { fail AudioError.UnsupportedRate { rate: rate } }
+            if ch > 2 { fail AudioError.TooManyChannels { count: ch } }
+            if !((tag == 1 && (bits == 16 || bits == 24 || bits == 32)) || (tag == 3 && bits == 32)) { fail AudioError.UnsupportedFormat { tag: tag, bits: bits } }
+            let w = bits / 8
+            // Some recorders leave the size open; trust the file's own length then.
+            let end = if body + size > n { n } else { body + size }
+            let frames = (end - body) / (w * ch)
+            if frames == 0 { fail AudioError.Empty }
+            let pcm = std.Vec.with_capacity<f32>(frames * 2)
+            for f in 0u64..frames {
+                for c in 0u64..2 {
+                    let o = body + (f * ch + (if c < ch { c } else { 0u64 })) * w
+                    pcm.push(
+                        if tag == 3 { std.f32.from_bits(le32(b, o).to_u32()) }
+                        else if w == 2 { le16(b, o).to_i16().to_f32() / 32768.0f32 }
+                        else if w == 3 { (((le16(b, o) << 8) | (b[o + 2].to_u64() << 24)).to_i32()).to_f32() / 2147483648.0f32 }
+                        else { le32(b, o).to_i32().to_f32() / 2147483648.0f32 }
+                    )
+                }
+            }
+            return Audio { rate: rate, pcm: move pcm }
+        }
+        at = body + size + size % 2
+    }
+    fail AudioError.NotAWav
+}
+
+fn put32(mut o: std.Vec<u8>, v: u64) { for k in 0u64..4 { o.push(((v >> (8 * k)) & 255).to_u8()) } }
+fn put16(mut o: std.Vec<u8>, v: u64) { o.push((v & 255).to_u8()); o.push(((v >> 8) & 255).to_u8()) }
+
+/// 32-bit float stereo WAV, so nothing is clipped or rounded.
+pub fn write_wav(pcm: [f32], rate: u64) -> std.Vec<u8> needs { std.tasks.Tasks } {
+    let bytes = pcm.len() * 4
+    let o = std.Vec.with_capacity<u8>(58)
+    put32(mut o, 0x46464952); put32(mut o, bytes + 50); put32(mut o, 0x45564157)
+    put32(mut o, 0x20746d66); put32(mut o, 18); put16(mut o, 3); put16(mut o, 2); put32(mut o, rate); put32(mut o, rate * 8); put16(mut o, 8); put16(mut o, 32); put16(mut o, 0)
+    put32(mut o, 0x74636166); put32(mut o, 4); put32(mut o, pcm.len() / 2)
+    put32(mut o, 0x61746164); put32(mut o, bytes)
+    let head = o.len(); let all = std.Vec.filled<u8>(head + bytes, 0u8)
+    for i in 0u64..head { all[i] = o[i] }
+    std.tasks.par_for_chunks_mut<u8>(mut all.slice_mut(head, head + bytes), 262144, { c: u64, mut part: [u8] =>
+        let from = pcm[c * 65536..c * 65536 + part.len() / 4]
+        for i in 0u64..from.len() {
+            let v = std.f32.to_bits(from[i])
+            part[4 * i] = (v & 255).to_u8(); part[4 * i + 1] = ((v >> 8) & 255).to_u8(); part[4 * i + 2] = ((v >> 16) & 255).to_u8(); part[4 * i + 3] = (v >> 24).to_u8()
+        }
+    })
+    all
+}
+
+fn gcd(a: u64, b: u64) -> u64 { let x = a; let y = b; while y != 0 { let t = x % y; x = y; y = t }; x }
+
+/// Modified Bessel function I0, for the Kaiser window.
+fn bessel(x: f64) -> f64 {
+    let s: f64 = 1.0; let t: f64 = 1.0
+    for k in 1u64..40 { t = t * (x / 2.0 / k.to_f64()) * (x / 2.0 / k.to_f64()); s += t }
+    s
+}
+
+/// Changes the sample rate of interleaved stereo with a 64-zero Kaiser-windowed sinc.
+pub fn resample(x: [f32], from: u64, to: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    if from == to { return x.to_vec() }
+    let g = gcd(from, to); let up = to / g; let down = from / g
+    let cut = if to < from { to.to_f64() / from.to_f64() } else { 1.0 }
+    cut = cut * 0.97
+    let half = (64.0 / cut).to_u64() + 1
+    let taps = 2 * half
+    let bank = std.Vec.with_capacity<f32>(up * taps)
+    for p in 0u64..up {
+        for k in 0u64..taps {
+            let t = k.to_f64() - (half - 1).to_f64() - p.to_f64() / up.to_f64()
+            let r = t / half.to_f64()
+            let win = if r * r < 1.0 { bessel(12.0 * (1.0 - r * r).sqrt()) / bessel(12.0) } else { 0.0 }
+            let a = PI * t * cut
+            bank.push(((if a * a < 0.000000000001 { cut } else { a.sin() / a * cut }) * win).to_f32())
+        }
+    }
+    // The same with every tap twice, for left and right, and filled up to whole vectors.
+    let wide = (taps + 3) / 4 * 4; let twice = std.Vec.filled<f32>(up * wide * 2, 0.0f32)
+    for p in 0u64..up { for k in 0u64..taps { let h = bank[p * taps + k]; twice[2 * (p * wide + k)] = h; twice[2 * (p * wide + k) + 1] = h } }
+    let n = x.len() / 2
+    let out = std.Vec.filled<f32>((n * up + down - 1) / down * 2, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), 16384, { ci: u64, mut part: [f32] =>
+        for i in 0u64..part.len() / 2 {
+            let pos = (ci * 8192 + i) * down
+            let at = pos / up; let row = pos % up * taps
+            if at + 1 >= half && at + wide - half < n {
+                let sum = std.simd.f32x8.splat(0.0f32); let more = sum; let from = 2 * (at + 1 - half); let tap = pos % up * wide * 2; let k: u64 = 0
+                while k + 16 <= 2 * wide {
+                    sum = std.simd.f32x8.load_slice(x, from + k).fma(std.simd.f32x8.load_slice(twice.view_of(), tap + k), sum)
+                    more = std.simd.f32x8.load_slice(x, from + k + 8).fma(std.simd.f32x8.load_slice(twice.view_of(), tap + k + 8), more); k += 16
+                }
+                if k < 2 * wide { sum = std.simd.f32x8.load_slice(x, from + k).fma(std.simd.f32x8.load_slice(twice.view_of(), tap + k), sum) }
+                let v = std.simd.f32x8.to_array(sum + more)
+                part[2 * i] = v[0] + v[2] + v[4] + v[6]; part[2 * i + 1] = v[1] + v[3] + v[5] + v[7]
+                continue
+            }
+            let l: f32 = 0.0f32; let r: f32 = 0.0f32
+            for k in 0u64..taps {
+                let s = at + k + 1
+                if s >= half && s - half < n { let h = bank[row + k]; l += x[2 * (s - half)] * h; r += x[2 * (s - half) + 1] * h }
+            }
+            part[2 * i] = l; part[2 * i + 1] = r
+        }
+    })
+    out
+}

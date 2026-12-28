@@ -1,0 +1,73 @@
+namespace nobleed
+
+/// Neighbouring segments share a quarter of their length and are cross-faded.
+const STRIDE: u64 = 257985
+
+pub fn segments(frames: u64) -> u64 { (frames + STRIDE - 1) / STRIDE }
+
+/// `split_song` through the windows of `b`, which are `SEGMENT` long: with more overlap, and turned as `Blend` does it.
+pub fn split_often(m: Model, song: [f32], move b: Blend, done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> needs { std.tasks.Tasks } {
+    let (mean, sd) = level(song)
+    if sd < 0.00000001 { return std.Vec.from_fn(STEMS, { _: u64 => std.Vec.filled<f32>(song.len(), 0.0f32) }) }
+    let mu = mean.to_f32(); let k = (1.0 / sd).to_f32(); let g = sd.to_f32()
+    let x = std.Vec.with_capacity<f32>(song.len()); for v in song { x.push((v - mu) * k) }
+    let stems = split_windows(move b, x.view_of(), { w: [f32] => m.separate(w) }, done)
+    for s in 0u64..STEMS { for i in 0u64..stems[s].len() { stems[s][i] = stems[s][i] * g + mu } }
+    stems
+}
+
+/// The song's way through HTDemucs' windows, which fade in and out in a straight line.
+pub fn ht_blend(frames: u64, overlap: u64, flips: bool) -> Blend {
+    let half = SEGMENT / 2; let fade = std.Vec.from_fn(SEGMENT, { i: u64 => (if i < half { i + 1 } else { SEGMENT - i }).to_f32() / half.to_f32() })
+    Blend.over(frames, STEMS, SEGMENT / overlap, flips, move fade)
+}
+
+/// Mean and deviation of the song's mono sum: the model was trained to expect sound levelled by them.
+fn level(song: [f32]) -> (f64, f64) {
+    let n = song.len() / 2; let a: f64 = 0.0; let b: f64 = 0.0
+    for i in 0u64..n { let v = (song[2 * i].to_f64() + song[2 * i + 1].to_f64()) * 0.5; a += v; b += v * v }
+    let mean = a / n.to_f64()
+    (mean, if n > 1 { ((b - a * mean) / (n - 1).to_f64()).sqrt() } else { 0.0 })
+}
+
+/// Splits a whole 44.1 kHz stereo song. Each stem comes back as interleaved stereo of the same
+/// length. `done(i, n)` is told after every segment.
+pub fn split_song(m: Model, song: [f32], done: |u64, u64| -> () from {}) -> std.Vec<std.Vec<f32>> needs { std.tasks.Tasks } {
+    let n = song.len() / 2
+    let (mean, sd) = level(song)
+    let stems = std.Vec.new<std.Vec<f32>>()
+    for _ in 0u64..STEMS { stems.push(std.Vec.filled<f32>(2 * n, 0.0f32)) }
+    if sd < 0.00000001 { return stems }     // digital silence
+    let mu = mean.to_f32(); let k = (1.0 / sd).to_f32(); let g = sd.to_f32()
+    let weight = std.Vec.filled<f32>(n, 0.0f32)
+    let x = std.Vec.filled<f32>(2 * SEGMENT, 0.0f32)
+    let half = SEGMENT / 2
+    let total = segments(n)
+    for q in 0u64..total {
+        let at = q * STRIDE
+        let len = if n - at < SEGMENT { n - at } else { SEGMENT }
+        // A short last segment sits in the middle, with the music before it as context.
+        let lead = (SEGMENT - len) / 2
+        for i in 0u64..SEGMENT {
+            let p = at + i
+            if p >= lead && p - lead < n { x[2 * i] = (song[2 * (p - lead)] - mu) * k; x[2 * i + 1] = (song[2 * (p - lead) + 1] - mu) * k }
+            else { x[2 * i] = 0.0f32; x[2 * i + 1] = 0.0f32 }
+        }
+        let y = m.separate(x.view_of())
+        for i in 0u64..len {
+            let w = (if i < half { i + 1 } else { SEGMENT - i }).to_f32() / half.to_f32()
+            weight[at + i] += w
+            for s in 0u64..STEMS {
+                let o = (s * SEGMENT + lead + i) * 2
+                stems[s][2 * (at + i)] += y[o] * w; stems[s][2 * (at + i) + 1] += y[o + 1] * w
+            }
+        }
+        done(q + 1, total)
+    }
+    for s in 0u64..STEMS {
+        for i in 0u64..n {
+            stems[s][2 * i] = stems[s][2 * i] / weight[i] * g + mu; stems[s][2 * i + 1] = stems[s][2 * i + 1] / weight[i] * g + mu
+        }
+    }
+    stems
+}

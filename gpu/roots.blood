@@ -1,0 +1,41 @@
+namespace nobleed.gpu.roots
+
+/// Never run. It names every kernel so that the compiler writes them all out for `make.blood`.
+pub fn main() {
+    provide { std.sys.Host } { provide { nobleed.gpu.Me, nobleed.gpu.Unit, nobleed.gpu.Swift } {
+        let n = std.os.args().len()
+        let a = std.Vec.filled<f32>(n, 0.0f32); let b = a.clone(); let c = a.clone(); let d = a.clone(); let e = a.clone(); let f = a.clone(); let g = a.clone()
+        nobleed.gpu.k_matmul(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.k_norm(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n, n, n, n, n)
+        nobleed.gpu.k_gate(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.k_add(mut a.view_of_mut(), mut e.view_of_mut(), b.view_of(), n)
+        nobleed.gpu.k_turn(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.k_attend(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), f.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.k_blur(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.k_regain(mut a.view_of_mut(), mut e.view_of_mut(), b.view_of(), c.view_of(), n, n, n)
+        nobleed.gpu.k_mask(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n, n)
+        nobleed.gpu.k_lay(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.k_attend_long(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.k_bend(mut a.view_of_mut(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.k_share(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n, n, n, n)
+        nobleed.gpu.t_weights(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_mul(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_mul_add(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n, n, n)
+        nobleed.gpu.t_mul_half(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_level(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.t_silu(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_gelu(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_silu_full(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n)
+        nobleed.gpu.t_norm(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n, n, n, n, n)
+        nobleed.gpu.t_attend(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), f.view_of(), b.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.t_attend_short(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), f.view_of(), b.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.t_fold(mut a.view_of_mut(), b.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.t_ready(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), f.view_of(), mut e.view_of_mut(), mut g.view_of_mut(), n, n, n, n)
+        nobleed.gpu.t_plain(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n, n)
+        nobleed.gpu.t_ask(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n)
+        nobleed.gpu.t_hear(mut a.view_of_mut(), b.view_of(), c.view_of(), mut e.view_of_mut(), n, n, n, n)
+        nobleed.gpu.t_join(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n, n, n)
+        nobleed.gpu.t_bend(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), mut e.view_of_mut(), n, n, n, n)
+        nobleed.gpu.t_share(mut a.view_of_mut(), b.view_of(), c.view_of(), d.view_of(), f.view_of(), mut e.view_of_mut(), n, n, n)
+    } }
+}

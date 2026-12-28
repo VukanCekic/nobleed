@@ -1,0 +1,175 @@
+namespace nobleed
+
+// SubRoFormer: 12 pairs of time and band transformers over 128 slowed-down bands, 48 kHz, 2-second windows.
+
+const DEEP: u64 = 576
+const LAYERS: u64 = 12
+/// Short-time frames per window, and the padded count the layers see (four frames to a token).
+const MOMENTS: u64 = 201
+const PADDED: u64 = 204
+const STEPS: u64 = 51
+
+struct Pair { time: Xf, band: Xf }
+
+pub struct SubRo {
+    bands: Bands, to_freq: Packed, to_time: Packed, hann: std.Vec<f32>, rot: std.Vec<f32>,
+    pre_t: TimeMix, pre_f: Xf, down: Lin, core: std.Vec<Pair>, up: Lin, nd: std.Vec<f32>, ne: std.Vec<f32>, join: Lin, joined: Lin,
+    post_t: TimeMix, post_f: Xf, heads: Lin, silu: bool,
+}
+
+/// 32-point transforms as plain 64 x 64 matrices over interleaved (re, im), window included.
+fn dft32(back: bool) -> Packed {
+    let m = std.Vec.filled<f32>(64 * 64, 0.0f32)
+    for i in 0u64..32 { for o in 0u64..32 {
+        let n = if back { o } else { i }
+        let w = (0.5 - 0.5 * (TAU * n.to_f64() / 32.0).cos()) * 0.17677669529663688110
+        let a = (if back { TAU } else { -TAU }) * (i * o % 32).to_f64() / 32.0
+        let c = (w * a.cos()).to_f32(); let s = (w * a.sin()).to_f32()
+        m[2 * i * 64 + 2 * o] = c; m[2 * i * 64 + 2 * o + 1] = s; m[(2 * i + 1) * 64 + 2 * o] = -s; m[(2 * i + 1) * 64 + 2 * o + 1] = c
+    } }
+    pack(m.view_of(), 64, 64)
+}
+
+/// `small` runs the 12 main layer pairs, nearly all of the work, in 8-bit arithmetic.
+pub fn SubRo.load(c: Checkpoint, small: bool) -> SubRo needs { std.tasks.Tasks } fails { ModelError } {
+    let core = std.Vec.new<Pair>()
+    for i in 0u64..LAYERS {
+        let t = Xf.load(c, "blocks.${i}.time_block", DEEP, 1536)?; let f = Xf.load(c, "blocks.${i}.freq_block", DEEP, 1536)?
+        core.push(if small { Pair { time: t.shrunk(), band: f.shrunk() } } else { Pair { time: move t, band: move f } })
+    }
+    // Four mask heads in one product.
+    let m = std.Vec.filled<f32>(TD * 4 * TD, 0.0f32); let hb = std.Vec.new<f32>()
+    for s in 0u64..4 {
+        let t = c.tensor("stem_mask_heads.${s}.weight", TD * TD)?; let b = c.tensor("stem_mask_heads.${s}.bias", TD)?
+        for o in 0u64..TD { for i in 0u64..TD { m[i * 4 * TD + s * TD + o] = t[o * TD + i] }; hb.push(b[o]) }
+    }
+    let ut = c.tensor("up.weight", DEEP * TD * 4)?; let ub = c.tensor("up.bias", TD)?
+    let um = std.Vec.filled<f32>(DEEP * 4 * TD, 0.0f32); let ubias = std.Vec.new<f32>()
+    for i in 0u64..DEEP { for o in 0u64..TD { for j in 0u64..4 { um[i * 4 * TD + j * TD + o] = ut[(i * TD + o) * 4 + j] } } }
+    for _ in 0u64..4 { for o in 0u64..TD { ubias.push(ub[o]) } }
+    let sq = [0.0f64; 32]
+    let env = std.Vec.filled<f32>(32 + 8 * (MOMENTS - 1), 0.0f32)
+    for i in 0u64..32 { let w = 0.5 - 0.5 * (TAU * i.to_f64() / 32.0).cos(); sq[i] = w * w }
+    for t in 0u64..MOMENTS { for i in 0u64..32 { env[8 * t + i] += sq[i].to_f32() } }
+    SubRo {
+        bands: Bands.load(c)?, to_freq: dft32(false), to_time: dft32(true), hann: move env, rot: rotary(256),
+        pre_t: TimeMix.load(c, "pre_blocks.0.time_block")?, pre_f: Xf.load(c, "pre_blocks.0.freq_block", TD, TH)?,
+        down: Lin.conv(c, "down", TD, DEEP, 4)?, core: move core, up: Lin { w: pack(um.view_of(), DEEP, 4 * TD), b: move ubias },
+        nd: c.tensor("fusion.norm_dec.scale", TD)?, ne: c.tensor("fusion.norm_enc.scale", TD)?,
+        join: Lin.conv(c, "fusion.proj_in", 2 * TD, 4 * TD, 1)?, joined: Lin.conv(c, "fusion.proj_out", 2 * TD, TD, 1)?,
+        post_t: TimeMix.load(c, "post_blocks.0.time_block")?, post_f: Xf.load(c, "post_blocks.0.freq_block", TD, TH)?,
+        heads: Lin { w: pack(m.view_of(), TD, 4 * TD), b: move hb }, silu: c.has(SILU),
+    }
+}
+
+/// The window as small tiles of sound: `[band][204][left | right][32 pitches][re, im]`.
+fn SubRo.tiles(m: SubRo, mix: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let spec = m.bands.spectrum(mix)
+    let feat = std.Vec.filled<f32>(BANDS * PADDED * TD, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut feat.view_of_mut(), PADDED * TD, { k: u64, mut part: [f32] =>
+        let z = std.Vec.filled<f32>(2 * SLOW, 0.0f32); let f = std.Vec.filled<f32>(MOMENTS * 64, 0.0f32)
+        for ch in 0u64..2 {
+            m.bands.take(spec.view_of(), ch, k, mut z.view_of_mut())
+            for t in 0u64..MOMENTS { for n in 0u64..32 {
+                let p = 8 * t + n
+                let i = if p < 16 { 16 - p } else if p - 16 >= SLOW { 2 * SLOW - 2 - (p - 16) } else { p - 16 }
+                f[64 * t + 2 * n] = z[2 * i]; f[64 * t + 2 * n + 1] = z[2 * i + 1]
+            } }
+            mul(f.view_of(), 0, 64, MOMENTS, m.to_freq, mut part, ch * 64, TD)
+        }
+    })
+    feat
+}
+
+/// What the layers make of a window: `[204][band][128]` descriptions the stem masks are read from.
+fn SubRo.listen(m: SubRo, feat: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let x = feat.to_vec()
+    std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), PADDED * TD, { _k: u64, mut part: [f32] => m.pre_t.apply(mut part, PADDED) })
+    let skip = m.pre_f.run(x.view_of(), PADDED, BANDS, true, m.rot.view_of())
+    let y = std.Vec.filled<f32>(BANDS * STEPS * DEEP, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), STEPS * DEEP, { k: u64, mut part: [f32] =>
+        let a = std.Vec.filled<f32>(PADDED * TD, 0.0f32)
+        for t in 0u64..PADDED { for i in 0u64..TD { a[t * TD + i] = skip[(t * BANDS + k) * TD + i] } }
+        m.down.into(a.view_of(), STEPS, mut part)
+    })
+    for i in 0u64..LAYERS {
+        let t = m.core[i].time.run(y.view_of(), BANDS, STEPS, i > 0, m.rot.view_of())
+        y = m.core[i].band.run(t.view_of(), STEPS, BANDS, true, m.rot.view_of())
+    }
+    let z = std.Vec.filled<f32>(BANDS * PADDED * TD, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut z.view_of_mut(), PADDED * TD, { k: u64, mut part: [f32] =>
+        let a = std.Vec.filled<f32>(STEPS * DEEP, 0.0f32); let c = std.Vec.filled<f32>(PADDED * 2 * TD, 0.0f32)
+        let u = std.Vec.filled<f32>(PADDED * 4 * TD, 0.0f32); let g = std.Vec.filled<f32>(PADDED * 2 * TD, 0.0f32)
+        for t in 0u64..STEPS { for i in 0u64..DEEP { a[t * DEEP + i] = y[(t * BANDS + k) * DEEP + i] } }
+        m.up.into(a.view_of(), STEPS, mut part)
+        rms_norm(part, 0, TD, PADDED, m.nd.view_of(), 0.0000000000000001f32, mut c.view_of_mut(), 0, 2 * TD)
+        rms_norm(skip.view_of(), k * TD, BANDS * TD, PADDED, m.ne.view_of(), 0.0000000000000001f32, mut c.view_of_mut(), TD, 2 * TD)
+        m.join.into(c.view_of(), PADDED, mut u.view_of_mut())
+        if m.silu { silu_gate(u.view_of(), PADDED, 2 * TD, mut g.view_of_mut()) } else { gelu_gate(u.view_of(), PADDED, 2 * TD, mut g.view_of_mut()) }
+        let o = std.Vec.filled<f32>(PADDED * TD, 0.0f32)
+        m.joined.into(g.view_of(), PADDED, mut o.view_of_mut())
+        add_rows(mut part, o.view_of())
+        m.post_t.apply(mut part, PADDED)
+    })
+    m.post_f.run(z.view_of(), PADDED, BANDS, true, m.rot.view_of())
+}
+
+/// Multiplies the tiles by each stem's mask and turns them back into sound, `[stem][frame][2]`.
+/// `masks` is `[band][moment][stem][128]`, complex factors.
+fn SubRo.render(m: SubRo, feat: [f32], stems: u64, masks: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let parts = std.Vec.filled<f32>(BANDS * 2 * stems * 2 * EDGE, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut parts.view_of_mut(), 2 * stems * 2 * EDGE, { k: u64, mut part: [f32] =>
+        let row = MOMENTS * stems * TD; let mask = masks[k * row..(k + 1) * row]
+        let f = std.Vec.filled<f32>(MOMENTS * 64, 0.0f32); let w = std.Vec.filled<f32>(MOMENTS * 64, 0.0f32)
+        let line = std.Vec.filled<f32>(2 * m.hann.len(), 0.0f32)
+        for o in 0u64..2 * stems {
+            let ch = o % 2 * 64
+            for t in 0u64..MOMENTS { for i in 0u64..32 {
+                let at = (k * PADDED + t) * TD + ch + 2 * i; let q = t * stems * TD + o * 64 + 2 * i
+                let r = feat[at]; let j = feat[at + 1]; let c = mask[q]; let s = mask[q + 1]
+                f[64 * t + 2 * i] = r * c - j * s; f[64 * t + 2 * i + 1] = r * s + j * c
+            } }
+            for i in 0u64..w.len() { w[i] = 0.0f32 }
+            mul(f.view_of(), 0, 64, MOMENTS, m.to_time, mut w.view_of_mut(), 0, 64)
+            for i in 0u64..line.len() { line[i] = 0.0f32 }
+            for t in 0u64..MOMENTS { for i in 0u64..64 { line[16 * t + i] += w[64 * t + i] } }
+            for i in 16u64..16 + SLOW { let e = 1.0f32 / m.hann[i]; line[2 * i] = line[2 * i] * e; line[2 * i + 1] = line[2 * i + 1] * e }
+            m.bands.give(line.view_of()[32..32 + 2 * SLOW], k, mut part[o * 2 * EDGE..(o + 1) * 2 * EDGE])
+        }
+    })
+    m.gather(parts.view_of(), stems)
+}
+
+/// The last step alone, for lines that were rendered elsewhere: `[band][output][1600][re, im]`.
+pub fn SubRo.finish(m: SubRo, lines: [f32], stems: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let parts = std.Vec.filled<f32>(BANDS * 2 * stems * 2 * EDGE, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut parts.view_of_mut(), 2 * stems * 2 * EDGE, { k: u64, mut part: [f32] =>
+        for o in 0u64..2 * stems { let at = (k * 2 * stems + o) * 2 * SLOW; m.bands.give(lines[at..at + 2 * SLOW], k, mut part[o * 2 * EDGE..(o + 1) * 2 * EDGE]) }
+    })
+    m.gather(parts.view_of(), stems)
+}
+
+fn SubRo.gather(m: SubRo, parts: [f32], stems: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let out = std.Vec.filled<f32>(stems * 2 * WINDOW, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), 2 * WINDOW, { s: u64, mut part: [f32] => m.bands.join_pair(parts, 2 * stems, 2 * s, mut part) })
+    out
+}
+
+/// Every stem's masks for a window, `[band][moment][stem][128]`.
+fn SubRo.masks(m: SubRo, feat: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let h = m.listen(feat)
+    let masks = std.Vec.filled<f32>(BANDS * MOMENTS * 4 * TD, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut masks.view_of_mut(), MOMENTS * 4 * TD, { k: u64, mut part: [f32] =>
+        let a = std.Vec.filled<f32>(MOMENTS * TD, 0.0f32)
+        for t in 0u64..MOMENTS { for i in 0u64..TD { a[t * TD + i] = h[(t * BANDS + k) * TD + i] } }
+        m.heads.into(a.view_of(), MOMENTS, mut part)
+    })
+    masks
+}
+
+/// Splits one window of interleaved stereo into `[stem][frame][2]`: vocals, bass, drums, other.
+pub fn SubRo.separate(m: SubRo, mix: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let feat = m.tiles(mix)
+    let masks = m.masks(feat.view_of())
+    m.render(feat.view_of(), 4, masks.view_of())
+}

@@ -1,0 +1,140 @@
+namespace nobleed
+
+const TAU: f64 = 6.28318530717958647692
+
+/// A complex transform of any length 16 * 2^a * 3^b * 5^c, split into passes at build time.
+pub struct Plan { n: u64, radix: std.Vec<u64>, tw: std.Vec<f32> }
+
+/// `w^1 .. w^(r-1)` for every butterfly column of every pass, as (re, im) pairs.
+pub fn Plan.new(n: u64) -> Plan {
+    let radix = std.Vec.new<u64>()
+    let left = n
+    // Radix 4 comes first: once 16 columns run side by side every later pass is fully vectorised.
+    while left % 4 == 0 { radix.push(4); left = left / 4 }
+    for r in [2u64, 3, 5] { while left % r == 0 { radix.push(r); left = left / r } }
+    assert left == 1 && n % 16 == 0
+    let tw = std.Vec.new<f32>()
+    let m = n
+    for i in 0u64..radix.len() {
+        let r = radix[i]
+        for p in 0u64..m / r { for k in 1u64..r {
+            let a = -TAU * (p * k).to_f64() / m.to_f64()
+            tw.push(a.cos().to_f32()); tw.push(a.sin().to_f32())
+        } }
+        m = m / r
+    }
+    Plan { n: n, radix: move radix, tw: move tw }
+}
+
+@inline(always)
+fn ld(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i) }
+
+/// Stores `(r + i j) * (wr + wi j)`.
+@inline(always)
+fn put(r: simd<f32, 8>, i: simd<f32, 8>, wr: f32, wi: f32, mut yr: [f32], mut yi: [f32], o: u64) {
+    let c = all(wr); let s = all(wi)
+    std.simd.f32x8.store_slice(r * c - i * s, mut yr, o)
+    std.simd.f32x8.store_slice(r * s + i * c, mut yi, o)
+}
+
+fn pass2(xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32], tw: [f32], n: u64, s: u64) {
+    let m = n / 2
+    for p in 0u64..m {
+        let a = s * p; let b = s * (p + m); let o = 2 * s * p
+        let q: u64 = 0
+        while q < s {
+            let ar = ld(xr, a + q); let ai = ld(xi, a + q); let br = ld(xr, b + q); let bi = ld(xi, b + q)
+            std.simd.f32x8.store_slice(ar + br, mut yr, o + q); std.simd.f32x8.store_slice(ai + bi, mut yi, o + q)
+            put(ar - br, ai - bi, tw[2 * p], tw[2 * p + 1], mut yr, mut yi, o + s + q)
+            q += 8
+        }
+    }
+}
+
+fn pass3(xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32], tw: [f32], n: u64, s: u64) {
+    let m = n / 3
+    let half = all(-0.5f32); let h = all(0.86602540378f32)
+    for p in 0u64..m {
+        let t = tw[4 * p..4 * p + 4]; let a = s * p; let g = s * m; let o = 3 * s * p
+        let q: u64 = 0
+        while q < s {
+            let ar = ld(xr, a + q); let ai = ld(xi, a + q)
+            let br = ld(xr, a + g + q); let bi = ld(xi, a + g + q); let cr = ld(xr, a + 2 * g + q); let ci = ld(xi, a + 2 * g + q)
+            let ur = br + cr; let ui = bi + ci; let vr = (bi - ci) * h; let vi = (cr - br) * h
+            std.simd.f32x8.store_slice(ar + ur, mut yr, o + q); std.simd.f32x8.store_slice(ai + ui, mut yi, o + q)
+            let mr = ur.fma(half, ar); let mi = ui.fma(half, ai)
+            put(mr + vr, mi + vi, t[0], t[1], mut yr, mut yi, o + s + q)
+            put(mr - vr, mi - vi, t[2], t[3], mut yr, mut yi, o + 2 * s + q)
+            q += 8
+        }
+    }
+}
+
+fn pass5(xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32], tw: [f32], n: u64, s: u64) {
+    let m = n / 5
+    let c1 = all(0.30901699437f32); let c2 = all(-0.80901699437f32)
+    let s1 = all(0.95105651630f32); let s2 = all(0.58778525229f32)
+    for p in 0u64..m {
+        let t = tw[8 * p..8 * p + 8]; let a = s * p; let g = s * m; let o = 5 * s * p
+        let q: u64 = 0
+        while q < s {
+            let ar = ld(xr, a + q); let ai = ld(xi, a + q)
+            let br = ld(xr, a + g + q); let bi = ld(xi, a + g + q); let cr = ld(xr, a + 2 * g + q); let ci = ld(xi, a + 2 * g + q)
+            let dr = ld(xr, a + 3 * g + q); let di = ld(xi, a + 3 * g + q); let er = ld(xr, a + 4 * g + q); let ei = ld(xi, a + 4 * g + q)
+            let t1r = br + er; let t1i = bi + ei; let t2r = cr + dr; let t2i = ci + di
+            let t3r = br - er; let t3i = bi - ei; let t4r = cr - dr; let t4i = ci - di
+            std.simd.f32x8.store_slice(ar + t1r + t2r, mut yr, o + q); std.simd.f32x8.store_slice(ai + t1i + t2i, mut yi, o + q)
+            let m1r = t1r.fma(c1, t2r.fma(c2, ar)); let m1i = t1i.fma(c1, t2i.fma(c2, ai))
+            let m2r = t1r.fma(c2, t2r.fma(c1, ar)); let m2i = t1i.fma(c2, t2i.fma(c1, ai))
+            let n1r = t3r.fma(s1, t4r * s2); let n1i = t3i.fma(s1, t4i * s2)
+            let n2r = t3r * s2 - t4r * s1; let n2i = t3i * s2 - t4i * s1
+            put(m1r + n1i, m1i - n1r, t[0], t[1], mut yr, mut yi, o + s + q)
+            put(m2r + n2i, m2i - n2r, t[2], t[3], mut yr, mut yi, o + 2 * s + q)
+            put(m2r - n2i, m2i + n2r, t[4], t[5], mut yr, mut yi, o + 3 * s + q)
+            put(m1r - n1i, m1i + n1r, t[6], t[7], mut yr, mut yi, o + 4 * s + q)
+            q += 8
+        }
+    }
+}
+
+fn pass(r: u64, xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32], tw: [f32], n: u64, s: u64) {
+    if r == 4 { stage(xr, xi, mut yr, mut yi, tw, n, s) }
+    else if r == 2 { pass2(xr, xi, mut yr, mut yi, tw, n, s) }
+    else if r == 3 { pass3(xr, xi, mut yr, mut yi, tw, n, s) }
+    else { pass5(xr, xi, mut yr, mut yi, tw, n, s) }
+}
+
+/// Forward transform of `xr + j xi`, in place; `yr`/`yi` are scratch of the same length. Nothing is
+/// scaled. Swapping the two parts on the way in and out gives the inverse.
+pub fn Plan.run(f: Plan, mut xr: [f32], mut xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let n = f.n; let s: u64 = 1; let at: u64 = 0
+    let tw = f.tw.view_of()
+    let odd = false
+    for k in 0u64..f.radix.len() {
+        let r = f.radix[k]
+        let size = 2 * (r - 1) * (n / r)
+        if odd { pass(r, yr, yi, mut xr, mut xi, tw[at..at + size], n, s) } else { pass(r, xr, xi, mut yr, mut yi, tw[at..at + size], n, s) }
+        odd = !odd
+        at += size
+        n = n / r; s = s * r
+    }
+    if odd { for i in 0u64..f.n { xr[i] = yr[i]; xi[i] = yi[i] } }
+}
+
+test "every length the band split needs matches the plain sum" {
+    for n in [2400u64, 480, 720] {
+        let f = Plan.new(n)
+        let xr = std.Vec.filled<f32>(n, 0.0f32); let xi = xr.clone(); let yr = xr.clone(); let yi = xr.clone()
+        for i in 0u64..n { xr[i] = ((i * 37 % 101).to_f64() / 50.0 - 1.0).to_f32(); xi[i] = ((i * 53 % 89).to_f64() / 44.0 - 1.0).to_f32() }
+        let ar = xr.clone(); let ai = xi.clone()
+        f.run(mut xr.view_of_mut(), mut xi.view_of_mut(), mut yr.view_of_mut(), mut yi.view_of_mut())
+        for b in [0u64, 1, 7, n / 2, n - 1] {
+            let sr = 0.0; let si = 0.0
+            for i in 0u64..n {
+                let a = -TAU * (b * i % n).to_f64() / n.to_f64(); let c = a.cos(); let d = a.sin()
+                sr += ar[i].to_f64() * c - ai[i].to_f64() * d; si += ar[i].to_f64() * d + ai[i].to_f64() * c
+            }
+            assert (sr - xr[b].to_f64()).abs() < 0.001 && (si - xi[b].to_f64()).abs() < 0.001
+        }
+    }
+}

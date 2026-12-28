@@ -1,0 +1,170 @@
+namespace nobleed.gpu
+
+// Talks to NVIDIA's driver, which is looked up only when a card is asked for, so the same program starts on
+// machines without one. No CUDA toolkit is needed.
+
+/// How the system finds a library.
+@target(os: "windows")
+pub shareable extern service WinLoad {
+    fn load(name: std.ffi.CStr, zero: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+}
+
+@target(os: "linux", os: "macos")
+pub shareable extern service UnixLoad {
+    fn load(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+}
+
+pub shareable extern service Heap {
+    fn grab(n: std.ffi.CSize) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+}
+
+/// The driver's functions, each called through the address found for it.
+pub shareable extern service Cuda {
+    @indirect fn init(f: u64, flags: u32) -> i32;
+    @indirect fn device(f: u64, mut dev: i32, n: i32) -> i32;
+    @indirect fn context(f: u64, mut ctx: u64, flags: u32, dev: i32) -> i32;
+    @indirect fn module(f: u64, mut m: u64, @ptr text: [u8]) -> i32;
+    @indirect fn entry(f: u64, mut e: u64, m: u64, name: std.ffi.CStr) -> i32;
+    @indirect fn alloc(f: u64, mut p: u64, bytes: std.ffi.CSize) -> i32;
+    @indirect fn send(f: u64, to: u64, @ptr from: [f32], bytes: std.ffi.CSize) -> i32;
+    @indirect fn fetch(f: u64, @ptr mut to: [f32], from: u64, bytes: std.ffi.CSize) -> i32;
+    @indirect fn launch(f: u64, e: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, near: u32, stream: u64, args: u64, extra: u64) -> i32;
+    @indirect fn sync(f: u64) -> i32;
+    @indirect fn query(f: u64, stream: u64) -> i32;
+    @indirect fn stream(f: u64, mut s: u64, flags: u32) -> i32;
+    @indirect fn settle(f: u64, stream: u64) -> i32;
+    @indirect fn event(f: u64, mut e: u64, flags: u32) -> i32;
+    @indirect fn record(f: u64, e: u64, stream: u64) -> i32;
+    @indirect fn await_event(f: u64, e: u64) -> i32;
+    @indirect fn send_by(f: u64, to: u64, @ptr from: [f32], bytes: std.ffi.CSize, stream: u64) -> i32;
+    @indirect fn fetch_by(f: u64, @ptr mut to: [f32], from: u64, bytes: std.ffi.CSize, stream: u64) -> i32;
+    @indirect fn close(f: u64, ctx: u64) -> i32;
+}
+
+@derive(Show)
+pub enum CardError { NoDriver, OldDriver { lacks: str }, NoCard, TooOld { code: i32 }, NoMemory, Full { floats: u64 }, Driver { step: str, code: i32 } }
+
+/// An opened graphics card with the kernels loaded.
+/// `fast` is 0 on cards without matrix units. `lane` carries copies past the kernels, which run one after another.
+pub struct Card { ctx: u64, module: u64, fast: u64, entry: u64, alloc: u64, send: u64, fetch: u64, launch: u64, sync: u64, query: u64, end: u64, args: u64, lane: u64, settle: u64, event: u64, record: u64, await_event: u64, send_by: u64, fetch_by: u64 }
+
+/// Most arguments a kernel takes.
+const SLOTS: u64 = 32
+
+fn library() -> u64 needs { WinLoad, UnixLoad } {
+    if std.os.target() == std.os.Os.Windows { WinLoad.load(c"nvcuda.dll", 0u64, 0x800u32) } else { UnixLoad.load(c"libcuda.so.1", 2i32) }
+}
+
+fn symbol(lib: u64, name: std.ffi.CStr, plain: str) -> u64 needs { WinLoad, UnixLoad } fails { CardError } {
+    let f = if std.os.target() == std.os.Os.Windows { WinLoad.find(lib, name) } else { UnixLoad.find(lib, name) }
+    if f == 0 { fail CardError.OldDriver { lacks: plain.clone() } }
+    f
+}
+
+fn ok(step: str, code: i32) fails { CardError } { if code != 0 { fail CardError.Driver { step: step.clone(), code: code } } }
+
+pub fn Card.open() -> Card needs { Cuda, WinLoad, UnixLoad, Heap } fails { CardError } {
+    let lib = library()
+    if lib == 0 { fail CardError.NoDriver }
+    if Cuda.init(symbol(lib, c"cuInit", "cuInit")?, 0u32) != 0 { fail CardError.NoCard }
+    let dev: i32 = 0; let ctx: u64 = 0; let mo: u64 = 0
+    if Cuda.device(symbol(lib, c"cuDeviceGet", "cuDeviceGet")?, mut dev, 0i32) != 0 { fail CardError.NoCard }
+    // 4: sleep rather than spin while waiting, which leaves the processor to the rest of the program.
+    let close = symbol(lib, c"cuCtxDestroy_v2", "cuCtxDestroy_v2")?
+    ok("context", Cuda.context(symbol(lib, c"cuCtxCreate_v2", "cuCtxCreate_v2")?, mut ctx, 4u32, dev))?
+    errdefer { let _ = Cuda.close(close, ctx) }
+    let text = CODE.clone(); text.push("\0")
+    let load = symbol(lib, c"cuModuleLoadData", "cuModuleLoadData")?
+    let code = Cuda.module(load, mut mo, text)
+    if code != 0 { fail CardError.TooOld { code: code } }
+    let quick = FAST.clone(); quick.push("\0"); let fast: u64 = 0
+    if Cuda.module(load, mut fast, quick) != 0 { fast = 0 }
+    let lane: u64 = 0
+    // 1: this stream does not wait for the kernels, nor they for it.
+    ok("stream", Cuda.stream(symbol(lib, c"cuStreamCreate", "cuStreamCreate")?, mut lane, 1u32))?
+    let c = Card {
+        ctx: ctx, module: mo, fast: fast, entry: symbol(lib, c"cuModuleGetFunction", "cuModuleGetFunction")?, alloc: symbol(lib, c"cuMemAlloc_v2", "cuMemAlloc_v2")?,
+        send: symbol(lib, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2")?, fetch: symbol(lib, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH_v2")?,
+        launch: symbol(lib, c"cuLaunchKernel", "cuLaunchKernel")?, sync: symbol(lib, c"cuCtxSynchronize", "cuCtxSynchronize")?,
+        query: symbol(lib, c"cuStreamQuery", "cuStreamQuery")?,
+        end: close, args: Heap.grab(std.ffi.CSize.from_u64(16 * SLOTS)),
+        lane: lane, settle: symbol(lib, c"cuStreamSynchronize", "cuStreamSynchronize")?, event: symbol(lib, c"cuEventCreate", "cuEventCreate")?,
+        record: symbol(lib, c"cuEventRecord", "cuEventRecord")?, await_event: symbol(lib, c"cuEventSynchronize", "cuEventSynchronize")?,
+        send_by: symbol(lib, c"cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync_v2")?, fetch_by: symbol(lib, c"cuMemcpyDtoHAsync_v2", "cuMemcpyDtoHAsync_v2")?,
+    }
+    if c.args == 0 { fail CardError.NoMemory }
+    c
+}
+
+/// Gives the card and everything on it back. Nothing may use `c` afterwards.
+pub fn Card.close(c: Card) needs { Cuda, Heap } { let _ = Cuda.close(c.end, c.ctx); Heap.free(c.args) }
+
+pub fn Card.kernel(c: Card, name: std.ffi.CStr) -> u64 needs { Cuda } fails { CardError } {
+    let e: u64 = 0
+    ok("kernel", Cuda.entry(c.entry, mut e, c.module, name))?
+    e
+}
+
+/// A kernel for the matrix units, or 0 on cards without them.
+pub fn Card.quick(c: Card, name: std.ffi.CStr) -> u64 needs { Cuda } fails { CardError } {
+    let e: u64 = 0
+    if c.fast != 0 { ok("kernel", Cuda.entry(c.entry, mut e, c.fast, name))? }
+    e
+}
+
+/// Room for `n` floats on the card.
+pub fn Card.room(c: Card, n: u64) -> u64 needs { Cuda } fails { CardError } {
+    let p: u64 = 0
+    if Cuda.alloc(c.alloc, mut p, std.ffi.CSize.from_u64(4 * n)) != 0 { fail CardError.Full { floats: n } }
+    p
+}
+
+pub fn Card.put(c: Card, to: u64, from: [f32]) needs { Cuda } fails { CardError } { ok("send", Cuda.send(c.send, to, from, std.ffi.CSize.from_u64(4 * from.len())))? }
+
+pub fn Card.get(c: Card, mut to: [f32], from: u64) needs { Cuda } fails { CardError } { let n = to.len(); ok("fetch", Cuda.fetch(c.fetch, mut to, from, std.ffi.CSize.from_u64(4 * n)))? }
+
+/// `from`, copied to fresh room on the card.
+pub fn Card.keep(c: Card, from: [f32]) -> u64 needs { Cuda } fails { CardError } { let p = c.room(from.len())?; c.put(p, from)?; p }
+
+/// Starts `gx * gy` groups of `lanes` threads that share `near` floats, after everything started before. Memory goes in
+/// `args` as its address and length.
+pub fn Card.run(c: Card, kernel: u64, gx: u64, gy: u64, lanes: u64, near: u64, args: [u64]) needs { Cuda, std.Unsafe } fails { CardError } {
+    assert args.len() <= SLOTS
+    let w = std.ffi.MutPtr.from_raw<u64>(c.args)
+    for i in 0u64..args.len() { w.write_at(i, args[i]); w.write_at(SLOTS + i, c.args + 8 * i) }
+    ok("launch", Cuda.launch(c.launch, kernel, gx.to_u32(), gy.to_u32(), 1u32, lanes.to_u32(), 1u32, 1u32, (4 * near).to_u32(), 0u64, c.args + 8 * SLOTS, 0u64))?
+}
+
+/// Has the card begin with what it was given; Windows otherwise collects launches until someone waits.
+pub fn Card.nudge(c: Card) needs { Cuda } { let _ = Cuda.query(c.query, 0u64) }
+
+pub fn Card.wait(c: Card) needs { Cuda } fails { CardError } { ok("wait", Cuda.sync(c.sync))? }
+
+/// A point in the card's work that can be waited for.
+pub fn Card.mark(c: Card) -> u64 needs { Cuda } fails { CardError } {
+    let e: u64 = 0
+    // 1: sleep while waiting.
+    ok("event", Cuda.event(c.event, mut e, 1u32))?
+    e
+}
+
+/// Puts the mark behind everything started so far.
+pub fn Card.set(c: Card, mark: u64) needs { Cuda } fails { CardError } { ok("record", Cuda.record(c.record, mark, 0u64))? }
+
+pub fn Card.reach(c: Card, mark: u64) needs { Cuda } fails { CardError } { ok("reach", Cuda.await_event(c.await_event, mark))? }
+
+/// `put` and `get` while kernels run. The kernels must not be using that memory.
+pub fn Card.slip_in(c: Card, to: u64, from: [f32]) needs { Cuda } fails { CardError } {
+    ok("send", Cuda.send_by(c.send_by, to, from, std.ffi.CSize.from_u64(4 * from.len()), c.lane))?
+    ok("send", Cuda.settle(c.settle, c.lane))?
+}
+
+pub fn Card.slip_out(c: Card, mut to: [f32], from: u64) needs { Cuda } fails { CardError } {
+    let n = to.len()
+    let code = Cuda.fetch_by(c.fetch_by, mut to, from, std.ffi.CSize.from_u64(4 * n), c.lane)
+    ok("fetch", Cuda.settle(c.settle, c.lane))?
+    ok("fetch", code)?
+}

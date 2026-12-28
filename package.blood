@@ -1,0 +1,6 @@
+Package {
+    name: "nobleed"
+    version: "0.1.0"
+    entry: "nobleed.main"
+    ffi: Ffi { symbols: ["nb_lane", "nb_group", "nb_floor", "nb_meet", "nb_madd", "nb_gather", "nb_low", "nb_high", "nb_halves", "nb_ex2", "nb_rcp", "nb_swap", "@indirect", "LoadLibraryExA", "GetProcAddress", "dlopen", "dlsym", "malloc", "free"] }
+}

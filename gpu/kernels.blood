@@ -1,0 +1,247 @@
+namespace nobleed.gpu
+
+// Everything the graphics card computes. Each `k_` function is run by thousands of threads at once;
+// `make.blood` turns them into NVIDIA code. A kernel's first argument is memory shared by its group of
+// threads. Vectors of 8 always start at a multiple of 8, which the card can load in one go. The `t_` kernels in
+// `halves.blood` do the heavy ones faster on cards with matrix units.
+
+/// What a thread knows about itself. These names only exist on the card.
+pub extern service Me {
+    fn lane() -> u32 = "nb_lane";
+    fn group() -> u32 = "nb_group";
+    fn floor() -> u32 = "nb_floor";
+    fn meet() = "nb_meet";
+}
+
+@inline(always)
+fn ld(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+
+@inline(always)
+fn st(v: simd<f32, 8>, mut x: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut x, at) }
+
+@inline(always)
+fn put(v: simd<f32, 8>, i: u64, w: simd<f32, 8>, a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.splat(std.simd.f32x8.lane(v, i)).fma(w, a) }
+
+/// Rows and columns of the result one group works out, and the terms it takes per step.
+pub const ROWS: u64 = 128
+pub const COLS: u64 = 64
+const TERMS: u64 = 16
+
+/// `out = x * w + b`: `x` is `[rows][k]`, `w` the CPU's panels of 16 outputs, `out` `[rows][n]`; `k` and `n`
+/// are multiples of 8. 128 threads share one 128 x 64 tile, 8 x 8 results each.
+pub fn k_matmul(mut near: [f32], x: [f32], w: [f32], b: [f32], mut out: [f32], rows: u64, k: u64, n: u64) needs { Me } {
+    let t = Me.lane().to_u64(); let r0 = Me.floor().to_u64() * ROWS; let c0 = Me.group().to_u64() * COLS
+    let mine = t / 8 * 8; let col = t % 8 * 8
+    let z = std.simd.f32x8.splat(0.0f32)
+    let a0 = z; let a1 = z; let a2 = z; let a3 = z; let a4 = z; let a5 = z; let a6 = z; let a7 = z
+    let row = r0 + t; let c = c0 + col
+    let from = (c / 16 * k) * 16 + c % 16
+    let p0: u64 = 0
+    while p0 < k {
+        // Thread `t` fetches row `t` of `x`, turned on its side, and one eighth of a row of `w`.
+        for h in 0u64..2 {
+            let v = if row < rows && p0 + 8 * h < k { ld(x, row * k + p0 + 8 * h) } else { z }
+            near[(8 * h + 0) * ROWS + t] = std.simd.f32x8.lane(v, 0); near[(8 * h + 1) * ROWS + t] = std.simd.f32x8.lane(v, 1)
+            near[(8 * h + 2) * ROWS + t] = std.simd.f32x8.lane(v, 2); near[(8 * h + 3) * ROWS + t] = std.simd.f32x8.lane(v, 3)
+            near[(8 * h + 4) * ROWS + t] = std.simd.f32x8.lane(v, 4); near[(8 * h + 5) * ROWS + t] = std.simd.f32x8.lane(v, 5)
+            near[(8 * h + 6) * ROWS + t] = std.simd.f32x8.lane(v, 6); near[(8 * h + 7) * ROWS + t] = std.simd.f32x8.lane(v, 7)
+        }
+        let p = p0 + t / 8
+        st(if p < k && c < n { ld(w, from + p * 16) } else { z }, mut near, TERMS * ROWS + t * 8)
+        Me.meet()
+        for q in 0u64..TERMS {
+            let v = ld(near, q * ROWS + mine); let y = ld(near, TERMS * ROWS + q * COLS + col)
+            a0 = put(v, 0, y, a0); a1 = put(v, 1, y, a1); a2 = put(v, 2, y, a2); a3 = put(v, 3, y, a3)
+            a4 = put(v, 4, y, a4); a5 = put(v, 5, y, a5); a6 = put(v, 6, y, a6); a7 = put(v, 7, y, a7)
+        }
+        Me.meet()
+        p0 += TERMS
+    }
+    if c >= n { return }
+    let e = ld(b, c); let o = (r0 + mine) * n + c; let left = r0 + mine
+    if left + 0 < rows { st(a0 + e, mut out, o) }
+    if left + 1 < rows { st(a1 + e, mut out, o + n) }
+    if left + 2 < rows { st(a2 + e, mut out, o + 2 * n) }
+    if left + 3 < rows { st(a3 + e, mut out, o + 3 * n) }
+    if left + 4 < rows { st(a4 + e, mut out, o + 4 * n) }
+    if left + 5 < rows { st(a5 + e, mut out, o + 5 * n) }
+    if left + 6 < rows { st(a6 + e, mut out, o + 6 * n) }
+    if left + 7 < rows { st(a7 + e, mut out, o + 7 * n) }
+}
+
+/// This thread's place among all threads of the launch.
+@inline(always)
+fn nth() -> u64 needs { Me } { Me.group().to_u64() * 128 + Me.lane().to_u64() }
+
+/// Threads that share a row in the norms, and rows a group of 128 threads takes.
+const SHARE: u64 = 8
+pub const NORM_ROWS: u64 = 16
+
+/// What to multiply this thread's row by, all but `scale`: its threads each square and add every eighth vector.
+@inline(always)
+fn evenly(mut near: [f32], x: [f32], row: u64, d: u64, fine: u64) -> simd<f32, 8> needs { Me } {
+    let t = Me.lane().to_u64(); let q = std.simd.f32x8.splat(0.0f32); let i = t % SHARE * 8
+    while i < d { let y = ld(x, row + i); q = y.fma(y, q); i += 8 * SHARE }
+    near[t] = std.simd.f32x8.reduce_add(q)
+    Me.meet()
+    let eps = if fine == 2 { 0.000000000000000000000000000001f32 } else if fine == 1 { 0.0000000000000001f32 } else { 0.000001f32 }
+    std.simd.f32x8.splat(1.0f32 / (std.simd.f32x8.reduce_add(ld(near, t / SHARE * SHARE)) / d.to_f32() + eps).sqrt())
+}
+
+/// Root-mean-square norm of rows of `d` values times `scale`. Rows start at `from` and are
+/// `stride` apart; results go to `to`, `step` apart. `fine` picks the guard against zero: 1e-6, 1e-16 or, for
+/// BS-Roformer, 1e-30.
+pub fn k_norm(mut near: [f32], x: [f32], scale: [f32], mut out: [f32], rows: u64, d: u64, from: u64, stride: u64, to: u64, step: u64, fine: u64) needs { Me } {
+    let r = nth() / SHARE; let n = if r < rows { d } else { 0u64 }
+    let g = evenly(mut near, x, from + r * stride, n, fine); let i = Me.lane().to_u64() % SHARE * 8
+    while i < n { st(ld(x, from + r * stride + i) * g * ld(scale, i), mut out, to + r * step + i); i += 8 * SHARE }
+}
+
+/// Each row of `x` holds `half` values, then `half` gates: `out = f(value) * gate`.
+pub fn k_gate(mut near: [f32], x: [f32], mut out: [f32], half: u64, count: u64, gelu: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= count { return }
+    let from = at / half * 2 * half + at % half
+    let a = ld(x, from)
+    st((if gelu == 1 { nobleed.vgelu(a) } else { nobleed.vsilu(a) }) * ld(x, from + half), mut out, at)
+}
+
+pub fn k_add(mut near: [f32], mut y: [f32], x: [f32], count: u64) needs { Me } {
+    let at = 8 * nth()
+    if at < count { st(ld(y, at) + ld(x, at), mut y, at) }
+}
+
+/// `out[s][i] = x[i][s]` for rows of `d` values.
+pub fn k_turn(mut near: [f32], x: [f32], mut out: [f32], seqs: u64, len: u64, d: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= seqs * len * d { return }
+    let c = at % d; let i = at / d % len; let s = at / d / len
+    st(ld(x, (i * seqs + s) * d + c), mut out, at)
+}
+
+/// Turns 16 of a head's 32 values, `a` and `b`, by the token's position; `p` is 8 or 0 into its line of `rot`.
+@inline(always)
+fn swing(a: simd<f32, 8>, b: simd<f32, 8>, rot: [f32], p: u64, far: bool) -> simd<f32, 8> {
+    let c = ld(rot, p); let s = ld(rot, p + 16)
+    if far { a * s + b * c } else { a * c - b * s }
+}
+
+/// Floats that the threads of a group share, for the kernels that need any.
+pub const NEAR_MUL: u64 = 3072
+pub const NEAR_REGAIN: u64 = 344
+pub const NEAR_NORM: u64 = 128
+/// For attention over at most 128 tokens: keys, values and a mask, 65 floats a token.
+pub const NEAR_ATTEND: u64 = 8320
+
+/// Attention of one head over one sequence per group, one token a thread, at most 128 tokens. `kv` carries the values in the
+/// last third of its rows; `q` and `k` are normed already, `k` with the 1 / sqrt(32) in it.
+pub fn k_attend(mut near: [f32], q: [f32], k: [f32], kv: [f32], rot: [f32], mut out: [f32], len: u64, d: u64) needs { Me } {
+    let t = Me.lane().to_u64(); let row = Me.floor().to_u64() * len + t; let h = Me.group().to_u64() * 32; let o = row * d + h
+    let z = std.simd.f32x8.splat(0.0f32); let ask = [z; 4]; let key = [z; 4]; let say = [z; 4]
+    if t < len { for j in 0u64..4 { ask[j] = ld(q, o + 8 * j); key[j] = ld(k, o + 8 * j); say[j] = ld(kv, row * 3 * d + 2 * d + h + 8 * j) } }
+    let v = attend(mut near, ask, key, say, rot, len, 128)
+    if t >= len { return }
+    st(v[0], mut out, o); st(v[1], mut out, o + 8); st(v[2], mut out, o + 16); st(v[3], mut out, o + 24)
+}
+
+/// What a head's token hears: `ask`, `key` and `say` are this thread's query, key and value. `most` threads take part, 64 or 128.
+@inline(always)
+fn attend(mut near: [f32], ask: [simd<f32, 8>; 4], key: [simd<f32, 8>; 4], say: [simd<f32, 8>; 4], rot: [f32], len: u64, most: u64) -> [simd<f32, 8>; 4] needs { Me } {
+    let t = Me.lane().to_u64(); let here = t < len; let z = std.simd.f32x8.splat(0.0f32); let vals = 32 * most; let shut = 64 * most
+    // Keys lie on their side, so that eight tokens are scored at once.
+    for j in 0u64..2 {
+        let a = if here { swing(key[j], key[j + 2], rot, 32 * t + 8 * j, false) } else { z }; let b = if here { swing(key[j], key[j + 2], rot, 32 * t + 8 * j, true) } else { z }
+        near[(8 * j + 0) * most + t] = std.simd.f32x8.lane(a, 0); near[(8 * j + 1) * most + t] = std.simd.f32x8.lane(a, 1)
+        near[(8 * j + 2) * most + t] = std.simd.f32x8.lane(a, 2); near[(8 * j + 3) * most + t] = std.simd.f32x8.lane(a, 3)
+        near[(8 * j + 4) * most + t] = std.simd.f32x8.lane(a, 4); near[(8 * j + 5) * most + t] = std.simd.f32x8.lane(a, 5)
+        near[(8 * j + 6) * most + t] = std.simd.f32x8.lane(a, 6); near[(8 * j + 7) * most + t] = std.simd.f32x8.lane(a, 7)
+        near[(8 * j + 16) * most + t] = std.simd.f32x8.lane(b, 0); near[(8 * j + 17) * most + t] = std.simd.f32x8.lane(b, 1)
+        near[(8 * j + 18) * most + t] = std.simd.f32x8.lane(b, 2); near[(8 * j + 19) * most + t] = std.simd.f32x8.lane(b, 3)
+        near[(8 * j + 20) * most + t] = std.simd.f32x8.lane(b, 4); near[(8 * j + 21) * most + t] = std.simd.f32x8.lane(b, 5)
+        near[(8 * j + 22) * most + t] = std.simd.f32x8.lane(b, 6); near[(8 * j + 23) * most + t] = std.simd.f32x8.lane(b, 7)
+    }
+    for j in 0u64..4 { st(say[j], mut near, vals + 32 * t + 8 * j) }
+    near[shut + t] = if here { 0.0f32 } else { -1000000.0f32 }
+    Me.meet()
+    if !here { return [z; 4] }
+    let qa = swing(ask[0], ask[2], rot, 32 * t, false); let qb = swing(ask[1], ask[3], rot, 32 * t + 8, false)
+    let qc = swing(ask[0], ask[2], rot, 32 * t, true); let qd = swing(ask[1], ask[3], rot, 32 * t + 8, true)
+    // Softmax in one pass: whenever a louder score turns up, what was gathered so far is scaled down to match.
+    let top: f32 = -1000000.0f32; let sum: f32 = 0.0f32
+    let v0 = z; let v1 = z; let v2 = z; let v3 = z
+    let g: u64 = 0
+    while g < len {
+        let s = ld(near, shut + g)
+        for i in 0u64..8 {
+            s = std.simd.f32x8.splat(std.simd.f32x8.lane(qa, i)).fma(ld(near, i * most + g), s)
+            s = std.simd.f32x8.splat(std.simd.f32x8.lane(qb, i)).fma(ld(near, (8 + i) * most + g), s)
+            s = std.simd.f32x8.splat(std.simd.f32x8.lane(qc, i)).fma(ld(near, (16 + i) * most + g), s)
+            s = std.simd.f32x8.splat(std.simd.f32x8.lane(qd, i)).fma(ld(near, (24 + i) * most + g), s)
+        }
+        let m = std.simd.f32x8.reduce_max(s)
+        if m > top {
+            let k = std.simd.f32x8.lane(nobleed.vexp(std.simd.f32x8.splat(top - m)), 0); let f = std.simd.f32x8.splat(k)
+            v0 = v0 * f; v1 = v1 * f; v2 = v2 * f; v3 = v3 * f; sum = sum * k; top = m
+        }
+        let e = nobleed.vexp(s - std.simd.f32x8.splat(top))
+        sum += std.simd.f32x8.reduce_add(e)
+        for i in 0u64..8 {
+            let w = std.simd.f32x8.splat(std.simd.f32x8.lane(e, i)); let a = vals + 32 * (g + i)
+            v0 = w.fma(ld(near, a), v0); v1 = w.fma(ld(near, a + 8), v1); v2 = w.fma(ld(near, a + 16), v2); v3 = w.fma(ld(near, a + 24), v3)
+        }
+        g += 8
+    }
+    let f = std.simd.f32x8.splat(1.0f32 / sum)
+    [v0 * f, v1 * f, v2 * f, v3 * f]
+}
+
+/// A width-7 filter along time for each of 128 channels: `x` and `out` are `[band][len][128]`.
+pub fn k_blur(mut near: [f32], conv: [f32], b: [f32], x: [f32], mut out: [f32], bands: u64, len: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= bands * len * 128 { return }
+    let i = at % 128; let t = at / 128 % len
+    let y = ld(b, i)
+    for j in 0u64..7 { if t + j >= 3 && t + j < len + 3 { y = ld(conv, j * 128 + i).fma(ld(x, at + j * 128 - 384), y) } }
+    st(y, mut out, at)
+}
+
+/// Lets a band's channels compete by their level over the window, in place on `[band][len][wide]`. One band a
+/// group, 8 channels a thread; `real` of the `wide` channels exist.
+pub fn k_regain(mut near: [f32], mut g: [f32], gamma: [f32], beta: [f32], len: u64, wide: u64, real: u64) needs { Me } {
+    let i = Me.lane().to_u64() * 8; let from = Me.group().to_u64() * len * wide + i
+    let q = std.simd.f32x8.splat(0.0f32)
+    for t in 0u64..len { let y = ld(g, from + t * wide); q = y.fma(y, q) }
+    for j in 0u64..8 { near[i + j] = std.simd.f32x8.lane(q, j).sqrt() }
+    Me.meet()
+    let all = std.simd.f32x8.splat(0.0f32); let c: u64 = 0
+    while c < wide { all = all + ld(near, c); c += 8 }
+    let k = 1.0f32 / (std.simd.f32x8.reduce_add(all) / real.to_f32() + 0.000001f32)
+    let level = ld(near, i) * std.simd.f32x8.splat(k) * ld(gamma, i) + std.simd.f32x8.splat(1.0f32); let b = ld(beta, i)
+    for t in 0u64..len { st(ld(g, from + t * wide).fma(level, b), mut g, from + t * wide) }
+}
+
+/// Tiles times masks, of which `masks` holds `held` moments a band: `out[band][output][moment]` holds 32 complex pitches; outputs are stem by stem, left then right.
+pub fn k_mask(mut near: [f32], feat: [f32], masks: [f32], mut out: [f32], bands: u64, padded: u64, moments: u64, held: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= bands * 8 * moments * 64 { return }
+    let i = at % 64; let t = at / 64 % moments; let o = at / 64 / moments % 8; let b = at / 64 / moments / 8
+    let f = ld(feat, (b * padded + t) * 128 + o % 2 * 64 + i); let m = ld(masks, (b * held + t) * 512 + o * 64 + i)
+    for j in 0u64..4 {
+        let r = std.simd.f32x8.lane(f, 2 * j); let q = std.simd.f32x8.lane(f, 2 * j + 1); let c = std.simd.f32x8.lane(m, 2 * j); let s = std.simd.f32x8.lane(m, 2 * j + 1)
+        out[at + 2 * j] = r * c - q * s; out[at + 2 * j + 1] = r * s + q * c
+    }
+}
+
+/// Lays the overlapping moments of each output over one another: `out[band][output][1600][re, im]`. `env` is what the
+/// windows add up to.
+pub fn k_lay(mut near: [f32], x: [f32], env: [f32], mut out: [f32], bands: u64, moments: u64, slow: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= bands * 8 * slow * 2 { return }
+    let line = at / (2 * slow); let i = at % (2 * slow) + 32; let hop = i / 16
+    let y = std.simd.f32x8.splat(0.0f32)
+    for j in 0u64..4 { if hop >= j && hop - j < moments { y = y + ld(x, (line * moments + hop - j) * 64 + 16 * j + i % 16) } }
+    for j in 0u64..4 {
+        let g = 1.0f32 / env[i / 2 + j]
+        out[at + 2 * j] = std.simd.f32x8.lane(y, 2 * j) * g; out[at + 2 * j + 1] = std.simd.f32x8.lane(y, 2 * j + 1) * g
+    }
+}

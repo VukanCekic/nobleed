@@ -1,0 +1,268 @@
+namespace nobleed.gpu.make
+
+// Turns the kernels in `kernels.blood`, `halves.blood`, `long.blood` and `swift.blood` into the NVIDIA code kept in `code.blood`. Needed only after changing
+// a kernel. The compiler writes the kernels as LLVM's text form; this lifts them out, gives each an entry
+// point the card can start, and lets Clang write PTX.
+//
+//     blood build nobleed.gpu.roots.main --emit ir --release -o DIR
+//     blood run nobleed.gpu.make.main -- DIR gpu/code.blood [--checked]
+//
+// `--checked` keeps Blood's bounds and overflow checks: a kernel that breaks one stops with an error. Without
+// it Clang may assume that they hold.
+
+@derive(Show)
+pub enum MakeError { Usage, Unknown { what: str }, Clang { said: str } }
+
+struct Def { name: str, head: str, body: std.Vec<str> }
+
+/// The name after the first `@` from `from`, up to its bracket.
+fn callee(line: str, from: u64) -> str {
+    let a = std.text.find_from(line, "@", from) ?? return ""
+    let b = std.text.find_from(line, "(", a) ?? return ""
+    line[a + 1..b].clone()
+}
+
+/// Promises that hold for one thread on a CPU but not for memory that a whole group writes.
+fn plain(line: str) -> str {
+    let s = line.clone()
+    for w in ["noalias ", "readonly ", "nocapture ", "writeonly ", "fastcc "] { s = std.text.replace(s, w, "") }
+    // Branch hints point into a table that stays behind.
+    s = s[0..std.text.find(s, ", !prof ") ?? s.len()].clone()
+    // Attribute groups name the CPU they were meant for.
+    let at = std.text.rfind(s, " #") ?? return s
+    let digits = at + 2 < s.len()
+    for i in at + 2..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { digits = false } }
+    if digits { s[0..at].clone() } else { s }
+}
+
+fn read_defs(dir: str, mut out: std.Vec<Def>, mut outside: std.Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for f in std.sys.Fs.list(dir)? {
+        if !std.text.ends_with(f.name, ".ll") { continue }
+        let text = std.sys.Fs.read_text("${dir}/${f.name}")?
+        let open = false
+        for line in std.text.lines(text) {
+            if open {
+                let last = out.len() - 1
+                if line == "}" { open = false }
+                out[last].body.push(line.clone())
+            } else if std.text.starts_with(line, "define available_externally ") {
+                // A copy for inlining; the function itself is in another file.
+                continue
+            } else if std.text.starts_with(line, "define ") {
+                out.push(Def { name: callee(line, 0), head: line.clone(), body: std.Vec.new<str>() }); open = true
+            } else if std.text.starts_with(line, "declare ") { outside.insert(callee(line, 0), line.clone()) }
+        }
+    }
+}
+
+/// Splits a parameter list at the commas that are not inside brackets.
+fn params(head: str) -> std.Vec<str> {
+    let out = std.Vec.new<str>(); let from = (std.text.find(head, "(") ?? 0) + 1; let depth: u64 = 0
+    for i in from..head.len() {
+        let c = head.byte(i)
+        if c == 40 { depth += 1 }
+        if (c == 44 && depth == 0) || (c == 41 && depth == 0) { if i > from { out.push(std.text.trim(head[from..i].clone())) }; from = i + 1 }
+        if c == 41 { if depth == 0 { break }; depth -= 1 }
+    }
+    out
+}
+
+/// How many floats a group of `kernel` shares, so that `--checked` notices one that goes past them.
+fn near(kernel: str) -> u64 {
+    if kernel == "t_ready" || kernel == "t_plain" { return nobleed.gpu.NEAR_READY }
+    if kernel == "t_attend" { return nobleed.gpu.NEAR_HEAR }
+    if kernel == "k_attend_long" { return nobleed.gpu.NEAR_LONG }
+    if kernel == "k_attend" { return nobleed.gpu.NEAR_ATTEND }
+    if std.text.ends_with(kernel, "_norm") { return nobleed.gpu.NEAR_NORM }
+    if kernel == "t_level" { return 2 * nobleed.gpu.NEAR_NORM }
+    if kernel == "t_attend_short" { return nobleed.gpu.NEAR_HEAR / 2 }
+    if kernel == "k_regain" { return nobleed.gpu.NEAR_REGAIN }
+    if kernel == "k_matmul" { return nobleed.gpu.NEAR_MUL }
+    0
+}
+
+/// The entry point: memory arrives as card addresses, and the first argument is the group's shared memory.
+fn entry(d: Def, short: str) -> str fails { MakeError } {
+    let sig = ""; let pre = ""; let args = ""; let i: u64 = 0
+    for p in params(d.head) {
+        let sep = if i == 0 { "" } else { ", " }
+        let used = std.text.contains(p, "dereferenceable(16)")
+        if used {
+            // `mut [f32]`: the address of an (address, length) pair.
+            pre.push("  %pair$i = alloca { ptr, i64 }, align 8\n")
+            if i == 0 { pre.push("  %a$i = addrspacecast ptr addrspace(3) @near to ptr\n") }
+            else { sig.push(if sig == "" { "" } else { ", " }); sig.push("ptr addrspace(1) %p$i"); pre.push("  %a$i = addrspacecast ptr addrspace(1) %p$i to ptr\n") }
+            if i > 0 { sig.push(", i64 %n$i") }
+            pre.push("  store ptr %a$i, ptr %pair$i, align 8\n  %l$i = getelementptr i8, ptr %pair$i, i64 8\n  store i64 ${if i == 0 { "${near(short)}" } else { "%n$i" }}, ptr %l$i, align 8\n")
+            args.push("${sep}ptr %pair$i")
+        } else if std.text.starts_with(p, "ptr ") {
+            sig.push(if sig == "" { "" } else { ", " }); sig.push("ptr addrspace(1) %p$i")
+            pre.push("  %a$i = addrspacecast ptr addrspace(1) %p$i to ptr\n"); args.push("${sep}ptr %a$i")
+        } else if std.text.starts_with(p, "i64 ") {
+            sig.push(if sig == "" { "" } else { ", " }); sig.push("i64 %p$i"); args.push("${sep}i64 %p$i")
+        } else { fail MakeError.Unknown { what: "parameter '${p}' of ${short}" } }
+        i += 1
+    }
+    let ret = std.text.trim(d.head[(std.text.find(d.head, "fastcc ") ?? 0) + 7..std.text.find(d.head, "@") ?? 0])
+    "define ptx_kernel void @${short}(${sig}) {\n${pre}  ${if ret == "void" { "" } else { "%r = " }}call ${ret} @${d.name}(${args})\n  ret void\n}\n"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, MakeError } {
+    provide { std.sys.Host } {
+        try { work(std.os.args())? } catch { MakeError.Unknown { what } => { std.sys.Stdio.write_out("${what}\n")?; std.sys.Process.exit(1) }, MakeError.Clang { said } => { std.sys.Stdio.write_out(said)?; std.sys.Process.exit(1) }, _ => ? }
+    }
+}
+
+fn work(args: std.Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, MakeError } {
+    if args.len() < 2 { fail MakeError.Usage }
+    let checked = args.len() > 2 && args[2] == "--checked"
+    let defs = std.Vec.new<Def>(); let outside = std.Map.new<str, str>()
+    read_defs(args[0], mut defs, mut outside)?
+    let out = "namespace nobleed.gpu\n\n// Written by make.blood from kernels.blood, halves.blood, long.blood and swift.blood; do not edit.\n"
+    // Turing (2018) for the plain kernels; the matrix instruction came with Ampere (2020).
+    out.push("\n/// Kernels for any supported card.\npub const CODE: str = r#\"\n${module(args[0], defs, outside, "k_", "sm_75", checked)?}\"#\n")
+    out.push("\n/// Kernels for cards with matrix units.\npub const FAST: str = r#\"\n${module(args[0], defs, outside, "t_", "sm_80", checked)?}\"#\n")
+    std.sys.write_text(args[1], out)?
+}
+
+/// The PTX of all kernels whose names start with `kind`.
+fn module(dir: str, defs: std.Vec<Def>, outside: std.Map<str, str>, kind: str, chip: str, checked: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, MakeError } {
+    let index = std.Map.new<str, u64>()
+    for i in 0u64..defs.len() { index.insert(defs[i].name.clone(), i) }
+    let todo = std.Vec.new<u64>(); let seen = std.Set.new<u64>(); let need = std.Set.new<str>()
+    let ll = "target triple = \"nvptx64-nvidia-cuda\"\n@near = external addrspace(3) global [0 x float], align 32\n"
+    let tail = ""; let names = std.Vec.new<str>()
+    for i in 0u64..defs.len() {
+        let at = std.text.find(defs[i].name, ".gpu.${kind}") ?? continue
+        let rest = defs[i].name[at + 5..defs[i].name.len()].clone()
+        let short = rest[0..std.text.find(rest, "$$") ?? rest.len()].clone()
+        tail.push(entry(defs[i], short)?); names.push(short); todo.push(i)
+    }
+    if names.len() == 0 { fail MakeError.Unknown { what: "no ${kind} kernels in ${dir}" } }
+    while todo.len() > 0 {
+        let i = todo.pop() ?? break
+        if seen.contains(i) { continue }
+        seen.insert(i)
+        let head = std.text.replace(plain(defs[i].head), "define hidden ", "define internal ")
+        ll.push("${head[0..(std.text.rfind(head, ")") ?? 0) + 1]} alwaysinline {\n")
+        for raw in defs[i].body {
+            let line = plain(raw)
+            if std.text.contains(line, "call ") {
+                if std.text.contains(line, "@__blood_trap_") { if checked { ll.push("  call void @llvm.trap()\n") }; continue }
+                let c = callee(line, std.text.find(line, "call ") ?? 0)
+                if index.contains(c) { todo.push(index.get(c) ?? 0) } else if std.text.starts_with(c, "llvm.") { need.insert(c) }
+                else if !std.text.starts_with(c, "nb_") { fail MakeError.Unknown { what: "${defs[i].name} calls ${c}" } }
+            }
+            // Kernels keep their vectors at multiples of their size.
+            if std.text.contains(line, "<8 x float>") { line = std.text.replace(line, ", align 4", ", align 32") }
+            if std.text.contains(line, "<4 x float>, ptr") || std.text.contains(line, "store <4 x float>") { line = std.text.replace(line, ", align 4", ", align 16") }
+            ll.push(line); ll.push("\n")
+        }
+    }
+    for n in need.items() { if n != "llvm.trap" { ll.push(plain(outside.get(n) ?? "")); ll.push("\n") } }
+    ll.push(CARD)
+    ll.push(tail)
+    let mid = "${dir}/${kind}.nv"; let ptx = "${dir}/${kind}.ptx"
+    std.sys.write_text(mid, ll)?
+    let cc = std.sys.command(std.sys.Env.var("BLOOD_CC") ?? "clang")
+    for a in ["--target=nvptx64-nvidia-cuda", "-march=${chip}", "-O3", "-nocudalib", "-Wno-override-module", "-mllvm", "-unroll-threshold=20000", "-x", "ir", "-S", "-o", ptx.clone(), mid.clone()] { std.sys.arg(mut cc, a) }
+    let got = std.sys.Process.run_status(cc)?
+    if !(got.status is .Code(0)) { fail MakeError.Clang { said: got.stderr.clone() } }
+    let out = ""
+    for line in std.text.lines(std.sys.Fs.read_text(ptx)?) {
+        let cut = std.text.trim_end(line[0..std.text.find(line, "//") ?? line.len()].clone())
+        if cut != "" { out.push(cut); out.push("\n") }
+    }
+    std.sys.Stdio.write_out("${chip}: ${std.text.join(names, ", ")}${if checked { " (checked)" } else { "" }}\n")?
+    out
+}
+
+/// What `Me`, `Unit` and `Swift` mean on the card.
+const CARD: str = r#"declare void @llvm.trap()
+declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32) convergent
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()
+define internal i32 @nb_lane() alwaysinline {
+  %r = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  ret i32 %r
+}
+define internal i32 @nb_group() alwaysinline {
+  %r = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()
+  ret i32 %r
+}
+define internal i32 @nb_floor() alwaysinline {
+  %r = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()
+  ret i32 %r
+}
+define internal void @nb_meet() alwaysinline convergent {
+  call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0) convergent
+  ret void
+}
+declare float @llvm.nvvm.ex2.approx.ftz.f(float)
+declare float @llvm.nvvm.rcp.approx.ftz.f(float)
+declare float @llvm.nvvm.shfl.sync.idx.f32(i32, float, i32, i32) convergent
+define internal float @nb_ex2(float %x) alwaysinline {
+  %r = call float @llvm.nvvm.ex2.approx.ftz.f(float %x)
+  ret float %r
+}
+define internal float @nb_rcp(float %x) alwaysinline {
+  %r = call float @llvm.nvvm.rcp.approx.ftz.f(float %x)
+  ret float %r
+}
+define internal float @nb_swap(float %x, i32 %with) alwaysinline convergent {
+  %r = call float @llvm.nvvm.shfl.sync.idx.f32(i32 -1, float %x, i32 %with, i32 31) convergent
+  ret float %r
+}
+define internal i32 @nb_halves(float %a, float %b) alwaysinline {
+  %x = fptrunc float %a to half
+  %y = fptrunc float %b to half
+  %u = insertelement <2 x half> poison, half %x, i32 0
+  %v = insertelement <2 x half> %u, half %y, i32 1
+  %r = bitcast <2 x half> %v to i32
+  ret i32 %r
+}
+define internal void @nb_madd(ptr %c, i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1) alwaysinline convergent {
+  %p1 = getelementptr float, ptr %c, i64 1
+  %p2 = getelementptr float, ptr %c, i64 2
+  %p3 = getelementptr float, ptr %c, i64 3
+  %c0 = load float, ptr %c, align 4
+  %c1 = load float, ptr %p1, align 4
+  %c2 = load float, ptr %p2, align 4
+  %c3 = load float, ptr %p3, align 4
+  %d = call { float, float, float, float } asm "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};", "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f"(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, float %c0, float %c1, float %c2, float %c3) convergent
+  %d0 = extractvalue { float, float, float, float } %d, 0
+  %d1 = extractvalue { float, float, float, float } %d, 1
+  %d2 = extractvalue { float, float, float, float } %d, 2
+  %d3 = extractvalue { float, float, float, float } %d, 3
+  store float %d0, ptr %c, align 4
+  store float %d1, ptr %p1, align 4
+  store float %d2, ptr %p2, align 4
+  store float %d3, ptr %p3, align 4
+  ret void
+}
+define internal void @nb_gather(ptr %c, i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1) alwaysinline convergent {
+  %p1 = getelementptr i32, ptr %c, i64 1
+  %c0 = load i32, ptr %c, align 4
+  %c1 = load i32, ptr %p1, align 4
+  %d = call { i32, i32 } asm "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {$0, $1}, {$2, $3, $4, $5}, {$6, $7}, {$8, $9};", "=r,=r,r,r,r,r,r,r,r,r"(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, i32 %c0, i32 %c1) convergent
+  %d0 = extractvalue { i32, i32 } %d, 0
+  %d1 = extractvalue { i32, i32 } %d, 1
+  store i32 %d0, ptr %c, align 4
+  store i32 %d1, ptr %p1, align 4
+  ret void
+}
+define internal float @nb_low(i32 %h) alwaysinline {
+  %v = bitcast i32 %h to <2 x half>
+  %x = extractelement <2 x half> %v, i32 0
+  %r = fpext half %x to float
+  ret float %r
+}
+define internal float @nb_high(i32 %h) alwaysinline {
+  %v = bitcast i32 %h to <2 x half>
+  %x = extractelement <2 x half> %v, i32 1
+  %r = fpext half %x to float
+  ret float %r
+}
+"#

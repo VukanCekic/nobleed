@@ -1,0 +1,79 @@
+namespace nobleed.gpu
+
+// The kernels that only BS-Roformer needs. Its sequences are too long for a group's shared memory, so attention walks along
+// them a block at a time.
+
+/// Tokens of a block, and the floats a group shares for their keys, values and mask.
+const HEAR: u64 = 64
+pub const NEAR_LONG: u64 = 8256
+
+/// Attention of one head for 128 tokens of one sequence of any length; a sequence has `tiles` such groups. Rows of `kv` hold the
+/// 8 heads' queries, keys with the 1 / sqrt(64) in them, values and gates. `out` is `[row][8 heads x 64]`.
+pub fn k_attend_long(mut near: [f32], kv: [f32], rot: [f32], mut out: [f32], len: u64, tiles: u64) needs { Me } {
+    let t = Me.lane().to_u64(); let h = Me.group().to_u64() * 64; let floor = Me.floor().to_u64(); let first = floor / tiles * len; let me = floor % tiles * 128 + t
+    let here = me < len; let wide = nobleed.BS_ASK; let z = std.simd.f32x8.splat(0.0f32); let ask = [z; 8]; let v = [z; 8]
+    if here { for j in 0u64..4 {
+        let a = ld(kv, (first + me) * wide + h + 8 * j); let b = ld(kv, (first + me) * wide + h + 32 + 8 * j); let c = ld(rot, 64 * me + 8 * j); let s = ld(rot, 64 * me + 32 + 8 * j)
+        ask[j] = a * c - b * s; ask[j + 4] = a * s + b * c
+    } }
+    let top: f32 = -1000000.0f32; let sum: f32 = 0.0f32
+    // Two threads fetch a token, half of it each. Keys lie on their side, so that eight tokens are scored at once.
+    let slot = t / 2; let half = t % 2 * 2; let from: u64 = 0
+    while from < len {
+        let token = from + slot; let real = token < len; let o = (first + token) * wide + h
+        for j in half..half + 2 {
+            let x = z; let y = z; let p = z; let q = z
+            if real {
+                let a = ld(kv, o + 512 + 8 * j); let b = ld(kv, o + 544 + 8 * j); let c = ld(rot, 64 * token + 8 * j); let s = ld(rot, 64 * token + 32 + 8 * j)
+                x = a * c - b * s; y = a * s + b * c; p = ld(kv, o + 1024 + 8 * j); q = ld(kv, o + 1056 + 8 * j)
+            }
+            for i in 0u64..8 { near[(8 * j + i) * HEAR + slot] = std.simd.f32x8.lane(x, i); near[(32 + 8 * j + i) * HEAR + slot] = std.simd.f32x8.lane(y, i) }
+            st(p, mut near, 64 * HEAR + 64 * slot + 8 * j); st(q, mut near, 64 * HEAR + 64 * slot + 32 + 8 * j)
+        }
+        if half == 0 { near[128 * HEAR + slot] = if real { 0.0f32 } else { -1000000.0f32 } }
+        Me.meet()
+        let g: u64 = 0
+        while here && g < HEAR && from + g < len {
+            let s = ld(near, 128 * HEAR + g)
+            for j in 0u64..8 { for i in 0u64..8 { s = std.simd.f32x8.splat(std.simd.f32x8.lane(ask[j], i)).fma(ld(near, (8 * j + i) * HEAR + g), s) } }
+            // Softmax in one pass, as in `attend`.
+            let m = std.simd.f32x8.reduce_max(s)
+            if m > top {
+                let k = std.simd.f32x8.lane(nobleed.vexp(std.simd.f32x8.splat(top - m)), 0); let f = std.simd.f32x8.splat(k)
+                for j in 0u64..8 { v[j] = v[j] * f }
+                sum = sum * k; top = m
+            }
+            let e = nobleed.vexp(s - std.simd.f32x8.splat(top))
+            sum += std.simd.f32x8.reduce_add(e)
+            for i in 0u64..8 {
+                let w = std.simd.f32x8.splat(std.simd.f32x8.lane(e, i)); let a = 64 * HEAR + 64 * (g + i)
+                for j in 0u64..8 { v[j] = w.fma(ld(near, a + 8 * j), v[j]) }
+            }
+            g += 8
+        }
+        Me.meet()
+        from += HEAR
+    }
+    if !here { return }
+    let gate = std.simd.f32x8.splat(kv[(first + me) * wide + 1536 + h / 64])
+    let f = nobleed.vsigmoid(gate) * std.simd.f32x8.splat(1.0f32 / sum)
+    for j in 0u64..8 { st(v[j] * f, mut out, (first + me) * 512 + h + 8 * j) }
+}
+
+/// GELU in place, or tanh if `tanh` is 1.
+pub fn k_bend(mut near: [f32], mut x: [f32], count: u64, tanh: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= count { return }
+    let v = ld(x, at)
+    st(if tanh == 1 { nobleed.vtanh(v) } else { nobleed.vgelu(v) }, mut x, at)
+}
+
+/// Each row of `x` holds `half` values, then `half` gates: puts value times sigmoid(gate) into `out`, whose rows are `stride`
+/// apart, from column `to` on. `add` is 1 to add to what is there.
+pub fn k_share(mut near: [f32], x: [f32], mut out: [f32], half: u64, count: u64, to: u64, stride: u64, add: u64) needs { Me } {
+    let at = 8 * nth()
+    if at >= count { return }
+    let row = at / half; let c = at % half; let from = 2 * row * half + c; let o = row * stride + to + c
+    let v = ld(x, from) * nobleed.vsigmoid(ld(x, from + half))
+    st(if add == 1 { ld(out, o) + v } else { v }, mut out, o)
+}

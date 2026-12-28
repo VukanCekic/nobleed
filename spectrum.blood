@@ -1,0 +1,135 @@
+namespace nobleed
+
+pub const NFFT: u64 = 4096
+pub const HOP: u64 = 1024
+pub const BINS: u64 = 2048
+const PI: f64 = 3.14159265358979323846
+
+pub struct Fft { tw: std.Vec<f32>, hann: std.Vec<f32> }
+
+/// Twiddles for each radix-4 stage of a 4096-point transform, stored as (re, im) for w, w^2, w^3.
+pub fn Fft.new() -> Fft {
+    let tw = std.Vec.new<f32>()
+    let n = NFFT
+    while n > 1 {
+        for p in 0u64..n / 4 {
+            for k in 1u64..4 {
+                let a = -2.0 * PI * (p * k).to_f64() / n.to_f64()
+                tw.push(a.cos().to_f32()); tw.push(a.sin().to_f32())
+            }
+        }
+        n = n / 4
+    }
+    let hann = std.Vec.new<f32>()
+    for i in 0u64..NFFT { hann.push((0.5 - 0.5 * (2.0 * PI * i.to_f64() / NFFT.to_f64()).cos()).to_f32()) }
+    Fft { tw: move tw, hann: move hann }
+}
+
+fn stage(xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32], tw: [f32], n: u64, s: u64) {
+    let m = n / 4
+    let q1 = s * m
+    for p in 0u64..m {
+        let t = tw[6 * p..6 * p + 6]
+        let ia = s * p
+        let o = 4 * s * p
+        if s >= 8 {
+            let w1r = all(t[0]); let w1i = all(t[1]); let w2r = all(t[2]); let w2i = all(t[3]); let w3r = all(t[4]); let w3i = all(t[5])
+            let q: u64 = 0
+            while q < s {
+                let ar = std.simd.f32x8.load_slice(xr, ia + q); let ai = std.simd.f32x8.load_slice(xi, ia + q)
+                let br = std.simd.f32x8.load_slice(xr, ia + q1 + q); let bi = std.simd.f32x8.load_slice(xi, ia + q1 + q)
+                let cr = std.simd.f32x8.load_slice(xr, ia + 2 * q1 + q); let ci = std.simd.f32x8.load_slice(xi, ia + 2 * q1 + q)
+                let dr = std.simd.f32x8.load_slice(xr, ia + 3 * q1 + q); let di = std.simd.f32x8.load_slice(xi, ia + 3 * q1 + q)
+                let sr = ar + cr; let si = ai + ci; let ur = ar - cr; let ui = ai - ci
+                let vr = br + dr; let vi = bi + di; let zr = br - dr; let zi = bi - di
+                std.simd.f32x8.store_slice(sr + vr, mut yr, o + q); std.simd.f32x8.store_slice(si + vi, mut yi, o + q)
+                let er = ur + zi; let ei = ui - zr
+                std.simd.f32x8.store_slice(er * w1r - ei * w1i, mut yr, o + s + q); std.simd.f32x8.store_slice(er * w1i + ei * w1r, mut yi, o + s + q)
+                let fr = sr - vr; let fi = si - vi
+                std.simd.f32x8.store_slice(fr * w2r - fi * w2i, mut yr, o + 2 * s + q); std.simd.f32x8.store_slice(fr * w2i + fi * w2r, mut yi, o + 2 * s + q)
+                let gr = ur - zi; let gi = ui + zr
+                std.simd.f32x8.store_slice(gr * w3r - gi * w3i, mut yr, o + 3 * s + q); std.simd.f32x8.store_slice(gr * w3i + gi * w3r, mut yi, o + 3 * s + q)
+                q += 8
+            }
+        } else {
+            for q in 0u64..s {
+                let ar = xr[ia + q]; let ai = xi[ia + q]; let br = xr[ia + q1 + q]; let bi = xi[ia + q1 + q]
+                let cr = xr[ia + 2 * q1 + q]; let ci = xi[ia + 2 * q1 + q]; let dr = xr[ia + 3 * q1 + q]; let di = xi[ia + 3 * q1 + q]
+                let sr = ar + cr; let si = ai + ci; let ur = ar - cr; let ui = ai - ci
+                let vr = br + dr; let vi = bi + di; let zr = br - dr; let zi = bi - di
+                yr[o + q] = sr + vr; yi[o + q] = si + vi
+                let er = ur + zi; let ei = ui - zr
+                yr[o + s + q] = er * t[0] - ei * t[1]; yi[o + s + q] = er * t[1] + ei * t[0]
+                let fr = sr - vr; let fi = si - vi
+                yr[o + 2 * s + q] = fr * t[2] - fi * t[3]; yi[o + 2 * s + q] = fr * t[3] + fi * t[2]
+                let gr = ur - zi; let gi = ui + zr
+                yr[o + 3 * s + q] = gr * t[4] - gi * t[5]; yi[o + 3 * s + q] = gr * t[5] + gi * t[4]
+            }
+        }
+    }
+}
+
+/// Forward 4096-point complex transform. The result ends up back in `xr`/`xi`; `yr`/`yi` are scratch.
+/// Swapping the two parts on the way in and out gives the unscaled inverse.
+pub fn Fft.run(f: Fft, mut xr: [f32], mut xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let n = NFFT; let s: u64 = 1; let at: u64 = 0
+    let tw = f.tw.view_of()
+    for k in 0u64..6 {
+        let t = tw[at..at + 6 * (n / 4)]
+        if k % 2 == 0 { stage(xr, xi, mut yr, mut yi, t, n, s) } else { stage(yr, yi, mut xr, mut xi, t, n, s) }
+        at += 6 * (n / 4)
+        n = n / 4; s = s * 4
+    }
+}
+
+/// Stereo spectrogram as `[frame][bin][left re, left im, right re, right im]`. Left and right go
+/// through one complex transform together. `mix` is interleaved stereo.
+pub fn Fft.forward(f: Fft, mix: [f32], len: u64, frames: u64) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let out = std.Vec.filled<f32>(frames * BINS * 4, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), BINS * 4, { t: u64, mut o: [f32] =>
+        let xr = [0.0f32; 4096]; let xi = [0.0f32; 4096]; let yr = [0.0f32; 4096]; let yi = [0.0f32; 4096]
+        let w = f.hann.view_of()
+        for j in 0u64..NFFT {
+            // Reflect at both ends of the signal.
+            let p = (t * HOP + j).to_i64() - 1536
+            let i = if p < 0 { -p } else { p }
+            let l = len.to_i64() - 1
+            if i > l { i = 2 * l - i }
+            let g = w[j] * 0.015625f32
+            xr[j] = mix[2 * i.to_u64()] * g; xi[j] = mix[2 * i.to_u64() + 1] * g
+        }
+        f.run(mut xr, mut xi, mut yr, mut yi)
+        for b in 0u64..BINS {
+            let c = (NFFT - b) % NFFT
+            o[4 * b] = 0.5f32 * (xr[b] + xr[c]); o[4 * b + 1] = 0.5f32 * (xi[b] - xi[c])
+            o[4 * b + 2] = 0.5f32 * (xi[b] + xi[c]); o[4 * b + 3] = 0.5f32 * (xr[c] - xr[b])
+        }
+    })
+    out
+}
+
+/// Inverse of `forward` for stem `s` of `z[frame][bin][stem * 4 + part]`, as interleaved stereo.
+pub fn Fft.inverse(f: Fft, z: [f32], stems: u64, s: u64, gain: f32, shift: f32, len: u64, frames: u64, mut out: [f32]) {
+    let xr = [0.0f32; 4096]; let xi = [0.0f32; 4096]; let yr = [0.0f32; 4096]; let yi = [0.0f32; 4096]
+    let w = f.hann.view_of()
+    // 64 undoes the forward scale, 4096 the transform's, 1.5 the four overlapping squared windows.
+    let k = 64.0f32 / 4096.0f32 / 1.5f32
+    for t in 0u64..frames {
+        for b in 0u64..BINS {
+            let i = (t * BINS + b) * stems * 4 + s * 4
+            let lr = z[i] * gain + shift; let li = z[i + 1] * gain + shift; let rr = z[i + 2] * gain + shift; let ri = z[i + 3] * gain + shift
+            if b == 0 { xr[0] = lr; xi[0] = rr } else {
+                xr[b] = lr - ri; xi[b] = li + rr
+                xr[NFFT - b] = lr + ri; xi[NFFT - b] = rr - li
+            }
+        }
+        xr[BINS] = 0.0f32; xi[BINS] = 0.0f32
+        f.run(mut xi, mut xr, mut yi, mut yr)
+        for j in 0u64..NFFT {
+            let p = t * HOP + j
+            if p >= 1536 && p - 1536 < len {
+                out[2 * (p - 1536)] += xr[j] * w[j] * k; out[2 * (p - 1536) + 1] += xi[j] * w[j] * k
+            }
+        }
+    }
+}

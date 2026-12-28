@@ -1,0 +1,130 @@
+namespace nobleed
+
+/// A weight matrix (`k` inputs by `n` outputs) laid out once at load time in panels of 16 outputs,
+/// so the hot loop reads it strictly forwards. The last panel is zero-padded.
+pub struct Packed { k: u64, n: u64, data: std.Vec<f32> }
+
+/// Terms per pass: 256 x 16 floats = 16 KiB, which stays in L1.
+const KC: u64 = 256
+
+/// Packs row-major `src[k][n]`.
+pub fn pack(src: [f32], k: u64, n: u64) -> Packed {
+    let panels = (n + 15) / 16
+    let d = std.Vec.filled<f32>(panels * 16 * k, 0.0f32)
+    pack_into(src, 0, n, k, n, mut d.view_of_mut())
+    Packed { k: k, n: n, data: move d }
+}
+
+/// Packs `k` rows of `n` floats, `stride` apart from `at`, into 16-wide panels.
+pub fn pack_into(src: [f32], at: u64, stride: u64, k: u64, n: u64, mut d: [f32]) {
+    for j in 0u64..(n + 15) / 16 {
+        let wide = if n - j * 16 < 16 { n - j * 16 } else { 16u64 }
+        for p in 0u64..k {
+            let s = at + p * stride + j * 16
+            let o = (j * k + p) * 16
+            if wide == 16 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, s), mut d, o)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, s + 8), mut d, o + 8)
+            } else {
+                for x in 0u64..wide { d[o + x] = src[s + x] }
+            }
+        }
+    }
+}
+
+/// 6x16 tile: `c += a * w` over `k` terms. Rows of `a` start at `a0` and are `ra` apart; `w` holds 16 columns per term.
+@inline(never)
+fn tile6(a: [f32], a0: u64, ra: u64, w: [f32], k: u64, mut c: [f32], c0: u64, rc: u64) {
+    let r0 = a[a0 + 0 * ra..a0 + 0 * ra + k]
+    let r1 = a[a0 + 1 * ra..a0 + 1 * ra + k]
+    let r2 = a[a0 + 2 * ra..a0 + 2 * ra + k]
+    let r3 = a[a0 + 3 * ra..a0 + 3 * ra + k]
+    let r4 = a[a0 + 4 * ra..a0 + 4 * ra + k]
+    let r5 = a[a0 + 5 * ra..a0 + 5 * ra + k]
+    let ws = w[0..16 * k]
+    let z = std.simd.f32x8.splat(0.0f32)
+    let x0 = z; let y0 = z
+    let x1 = z; let y1 = z
+    let x2 = z; let y2 = z
+    let x3 = z; let y3 = z
+    let x4 = z; let y4 = z
+    let x5 = z; let y5 = z
+    for p in 0u64..k {
+        let w0 = std.simd.f32x8.load_slice(ws, 16 * p); let w1 = std.simd.f32x8.load_slice(ws, 16 * p + 8)
+        let v0 = std.simd.f32x8.splat(r0[p]); x0 = v0.fma(w0, x0); y0 = v0.fma(w1, y0)
+        let v1 = std.simd.f32x8.splat(r1[p]); x1 = v1.fma(w0, x1); y1 = v1.fma(w1, y1)
+        let v2 = std.simd.f32x8.splat(r2[p]); x2 = v2.fma(w0, x2); y2 = v2.fma(w1, y2)
+        let v3 = std.simd.f32x8.splat(r3[p]); x3 = v3.fma(w0, x3); y3 = v3.fma(w1, y3)
+        let v4 = std.simd.f32x8.splat(r4[p]); x4 = v4.fma(w0, x4); y4 = v4.fma(w1, y4)
+        let v5 = std.simd.f32x8.splat(r5[p]); x5 = v5.fma(w0, x5); y5 = v5.fma(w1, y5)
+    }
+    let o0 = c0 + 0 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o0) + x0, mut c, o0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o0 + 8) + y0, mut c, o0 + 8)
+    let o1 = c0 + 1 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o1) + x1, mut c, o1)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o1 + 8) + y1, mut c, o1 + 8)
+    let o2 = c0 + 2 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o2) + x2, mut c, o2)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o2 + 8) + y2, mut c, o2 + 8)
+    let o3 = c0 + 3 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o3) + x3, mut c, o3)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o3 + 8) + y3, mut c, o3 + 8)
+    let o4 = c0 + 4 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o4) + x4, mut c, o4)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o4 + 8) + y4, mut c, o4 + 8)
+    let o5 = c0 + 5 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o5) + x5, mut c, o5)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o5 + 8) + y5, mut c, o5 + 8)
+}
+
+/// 1x16 tile: `c += a * w` over `k` terms. Rows of `a` start at `a0` and are `ra` apart; `w` holds 16 columns per term.
+@inline(never)
+fn tile1(a: [f32], a0: u64, ra: u64, w: [f32], k: u64, mut c: [f32], c0: u64, rc: u64) {
+    let r0 = a[a0 + 0 * ra..a0 + 0 * ra + k]
+    let ws = w[0..16 * k]
+    let z = std.simd.f32x8.splat(0.0f32)
+    let x0 = z; let y0 = z
+    for p in 0u64..k {
+        let w0 = std.simd.f32x8.load_slice(ws, 16 * p); let w1 = std.simd.f32x8.load_slice(ws, 16 * p + 8)
+        let v0 = std.simd.f32x8.splat(r0[p]); x0 = v0.fma(w0, x0); y0 = v0.fma(w1, y0)
+    }
+    let o0 = c0 + 0 * rc
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o0) + x0, mut c, o0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, o0 + 8) + y0, mut c, o0 + 8)
+}
+
+/// `c += a[.., p0..p1] * w[p0..p1, ..]` for `m` rows. `a0` is where term `p0` of row 0 lives.
+/// `w` is panel data of depth `kw`; `n` outputs.
+pub fn mul_raw(a: [f32], a0: u64, ra: u64, m: u64, w: [f32], kw: u64, n: u64, p0: u64, p1: u64, mut c: [f32], c0: u64, rc: u64) {
+    let tmp: [f32; 96] = [0.0f32; 96]
+    let p = p0
+    while p < p1 {
+        let k = if p1 - p < KC { p1 - p } else { KC }
+        let j: u64 = 0
+        while j < n {
+            let panel = w[(j * kw + p * 16)..(j * kw + (p + k) * 16)]
+            let full = n - j >= 16
+            let i: u64 = 0
+            while i < m {
+                let six = m - i >= 6
+                let at = a0 + (p - p0) + i * ra
+                if full {
+                    if six { tile6(a, at, ra, panel, k, mut c, c0 + i * rc + j, rc) } else { tile1(a, at, ra, panel, k, mut c, c0 + i * rc + j, rc) }
+                } else {
+                    for x in 0u64..96 { tmp[x] = 0.0f32 }
+                    if six { tile6(a, at, ra, panel, k, mut tmp, 0, 16) } else { tile1(a, at, ra, panel, k, mut tmp, 0, 16) }
+                    let rows = if six { 6u64 } else { 1u64 }
+                    for r in 0u64..rows { for x in 0u64..n - j { c[c0 + (i + r) * rc + j + x] += tmp[r * 16 + x] } }
+                }
+                i += if six { 6u64 } else { 1u64 }
+            }
+            j += 16
+        }
+        p += k
+    }
+}
+
+pub fn mul(a: [f32], a0: u64, ra: u64, m: u64, w: Packed, mut c: [f32], c0: u64, rc: u64) {
+    mul_raw(a, a0, ra, m, w.data.view_of(), w.k, w.n, 0, w.k, mut c, c0, rc)
+}

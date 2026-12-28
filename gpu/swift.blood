@@ -1,0 +1,214 @@
+namespace nobleed.gpu
+
+// BS-Roformer's kernels for cards with matrix units; `halves.blood` explains the units, patches and strips. Rows here are
+// `[sequence][token]`, and `len`, a sequence's length in memory, is a multiple of 32 of which the first `real` tokens exist.
+//
+// The order in which attention adds up its keys and values does not matter as long as it is the same for both. Within every
+// 16 tokens, place `2p` is token `p` and place `2p + 1` token `p + 8`: that is how a thread's own scores already pair up
+// as the first factor of the product with the values. So nothing has to change hands between the two products.
+
+/// More of what only the card has. `swap` gives the value of the thread `with` in the same warp; all 32 call it together.
+pub extern service Swift {
+    fn ex2(x: f32) -> f32 = "nb_ex2";
+    fn rcp(x: f32) -> f32 = "nb_rcp";
+    fn swap(x: f32, with: u32) -> f32 = "nb_swap";
+}
+
+const LOG2E: f32 = 1.44269504f32
+
+/// Full sums come twice as often here as in `product`, which makes up for much of what half precision loses.
+@inline(always)
+fn finer(x: [f32], w: [f32], rows: u64, k: u64, n: u64, tall: u64, wide: u64) -> [f32; 64] needs { Me, Unit } { product_at(x, w, rows, k, n, tall, wide, Me.group().to_u64(), 2) }
+
+@inline(always)
+fn quick_exp(x: f32) -> f32 needs { Swift } { Swift.ex2(x * LOG2E) }
+@inline(always)
+fn quick_sigmoid(x: f32) -> f32 needs { Swift } { Swift.rcp(1.0f32 + quick_exp(-x)) }
+@inline(always)
+fn quick_tanh(x: f32) -> f32 needs { Swift } { 1.0f32 - 2.0f32 * Swift.rcp(1.0f32 + quick_exp(2.0f32 * x)) }
+
+/// The formula of `vgelu` with the card's own exponential and reciprocal.
+@inline(always)
+fn quick_gelu(x: f32) -> f32 needs { Swift } {
+    let u = x.abs() * 0.70710678f32; let t = Swift.rcp(u.fma(0.3275911f32, 1.0f32))
+    let y = t.fma(1.061405429f32, -1.453152027f32); y = y.fma(t, 1.421413741f32); y = y.fma(t, -0.284496736f32); y = y.fma(t, 0.254829592f32)
+    let tail = 0.5f32 * y * t * quick_exp(-u * u)
+    x * (if x < 0.0f32 { tail } else { 1.0f32 - tail })
+}
+
+/// Floats a group of `t_ready` shares.
+pub const NEAR_READY: u64 = 1152
+
+/// Norms rows of 256 numbers from `[token][sequence]` or, for one sequence of all rows, as they lie, into patches of halves.
+/// Rows that do not exist become zeros. With `gated` it also works out the 8 heads' gates, `[row][8]`.
+@inline(always)
+fn ready(mut near: [f32], x: [f32], scale: [f32], w: [f32], b: [f32], mut out: [f32], mut gates: [f32], rows: u64, seqs: u64, len: u64, real: u64, gated: bool) needs { Me, Unit, Swift } {
+    let t = Me.lane().to_u64(); let r = nth() / SHARE; let i = t % SHARE * 8; let there = r < rows && r % len < real; let from = across(r, seqs, len) * 256
+    let z = std.simd.f32x8.splat(0.0f32); let held = [z; 4]; let q = z
+    if there { for j in 0u64..4 { held[j] = ld(x, from + i + 64 * j); q = held[j].fma(held[j], q) } }
+    near[t] = std.simd.f32x8.reduce_add(q)
+    Me.meet()
+    let sum = std.simd.f32x8.reduce_add(ld(near, t / SHARE * SHARE)); let g = std.simd.f32x8.splat(1.0f32 / (sum / 256.0f32 + 0.000000000000000000000000000001f32).sqrt())
+    for j in 0u64..4 { held[j] = held[j] * g * ld(scale, i + 64 * j) }
+    if gated {
+        for h in 0u64..8 {
+            let p = z; for j in 0u64..4 { p = held[j].fma(ld(w, h * 256 + i + 64 * j), p) }
+            near[128 + t / SHARE * 64 + h * 8 + t % SHARE] = std.simd.f32x8.reduce_add(p)
+        }
+        Me.meet()
+        if r < rows { gates[r * 8 + t % SHARE] = quick_sigmoid(std.simd.f32x8.reduce_add(ld(near, 128 + t / SHARE * 64 + t % SHARE * 8)) + b[t % SHARE]) }
+    }
+    if r < rows { for j in 0u64..4 { fold(held[j], mut out, r, i + 64 * j, 256) } }
+}
+
+pub fn t_ready(mut near: [f32], x: [f32], scale: [f32], w: [f32], b: [f32], mut out: [f32], mut gates: [f32], rows: u64, seqs: u64, len: u64, real: u64) needs { Me, Unit, Swift } { ready(mut near, x, scale, w, b, mut out, mut gates, rows, seqs, len, real, true) }
+pub fn t_plain(mut near: [f32], x: [f32], scale: [f32], mut out: [f32], rows: u64, seqs: u64, len: u64, real: u64) needs { Me, Unit, Swift } { let none = [0.0f32; 8]; ready(mut near, x, scale, scale, scale, mut out, mut none, rows, seqs, len, real, false) }
+
+/// Queries, keys and values of 8 heads of 64, one after the other in `out`, each `[sequence][head][16 tokens][16 numbers]` in patches
+/// (queries) or strips (keys, and values whose places are tokens). Queries and keys are turned by position. A warp's 64 columns
+/// are one head of one kind. `rot` holds two cosines and two sines for each thread, `[token][4][4]`.
+pub fn t_ask(mut near: [f32], x: [f32], w: [f32], rot: [f32], mut out: [f32], rows: u64, len: u64) needs { Me, Unit } {
+    let c = product(x, w, rows, 256, 1536, TALL, WIDE)
+    let t = Me.lane().to_u64(); let lane = t % 32; let g = lane / 4; let l = lane % 4
+    let col = Me.group().to_u64() * WIDE + t / 32 % (WIDE / 64) * 64; let kind = col / 512; let h = col % 512 / 64
+    let up = Me.floor().to_u64() * (TALL / 16) + t / 32 / (WIDE / 64) * 2
+    if up * 16 >= rows { return }
+    let s = up * 16 / len; let first = up - s * (len / 16); let base = kind * rows * 256 + ((s * 8 + h) * (len / 16) + first) * 512
+    for m in 0u64..2 {
+        let at = base + m * 512; let a = 32 * m
+        if kind == 2 {
+            for j in 0u64..8 { for u in 0u64..2 {
+                let o = 8 * j + 2 * l + u
+                out[at + o / 16 * 128 + (o % 8 * 4 + g % 4) * 4 + o % 16 / 8 * 2 + g / 4] = half(c[a + 4 * j + u], c[a + 4 * j + 2 + u])
+            } }
+        } else {
+            let y = [0.0f32; 32]
+            for i in 0u64..2 { for j in 0u64..4 {
+                let f = std.simd.f32x4.load_slice(rot, (((first + m) * 16 + g + 8 * i) * 16 + 4 * j + l) * 4)
+                for u in 0u64..2 {
+                    let p = c[a + 4 * j + 2 * i + u]; let q = c[a + 16 + 4 * j + 2 * i + u]; let co = std.simd.f32x4.lane(f, u); let si = std.simd.f32x4.lane(f, 2 + u)
+                    y[4 * j + 2 * i + u] = p * co - q * si; y[16 + 4 * j + 2 * i + u] = p * si + q * co
+                }
+            } }
+            for d in 0u64..4 { for n in 0u64..2 { for i in 0u64..2 {
+                let v = half(y[8 * d + 4 * n + 2 * i], y[8 * d + 4 * n + 2 * i + 1])
+                if kind == 0 { out[at + d * 128 + lane * 4 + i + 2 * n] = v } else { let place = 2 * g + i; out[at + d * 128 + (place % 8 * 4 + l) * 4 + place / 8 * 2 + n] = v }
+            } } }
+        }
+    }
+}
+
+/// Attention of one head over one sequence a group, `warps` times 32 queries. A warp needs no other: it walks along all keys, 64 at a
+/// time, and scales down what it has gathered whenever a louder score turns up. The gated result goes into patches of 512 columns.
+pub fn t_hear(mut near: [f32], qkv: [f32], gates: [f32], mut out: [f32], rows: u64, len: u64, real: u64, warps: u64) needs { Me, Unit, Swift } {
+    let t = Me.lane().to_u64(); let lane = t % 32; let g = lane / 4; let l = lane % 4; let h = Me.group().to_u64()
+    let tiles = len / (32 * warps); let s = Me.floor().to_u64() / tiles; let up = (Me.floor().to_u64() % tiles * warps + t / 32) * 2
+    let base = (s * 8 + h) * (len / 16) * 512; let keys = rows * 256 + base; let says = 2 * rows * 256 + base
+    let ask = [[0u32; 4]; 8]
+    for m in 0u64..2 { for p in 0u64..4 { ask[4 * m + p] = bits(std.simd.f32x4.load_slice(qkv, base + ((up + m) * 4 + p) * 128 + lane * 4)) } }
+    let c = [0.0f32; 64]; let top = [-1.0e30f32; 4]; let sum = [0.0f32; 4]; let from: u64 = 0
+    // What the next product needs is asked for one product ahead. Past the end of a sequence, where nothing exists, its last numbers
+    // stand in: they count for nothing, but must be numbers.
+    let last = len / 4 - 1
+    let next = std.simd.f32x4.load_slice(qkv, keys + lane * 4)
+    while from < len / 16 {
+        let e = [0.0f32; 64]
+        for q in 0u64..16 {
+            let k = next; let b = q / 4; let p = q % 4
+            next = std.simd.f32x4.load_slice(qkv, (if q < 15 { keys + std.num.min(from * 4 + q + 1, last) * 128 } else { says + from * 512 }) + lane * 4)
+            for m in 0u64..2 { let o = 32 * m + 8 * b; madd(mut e[o..o + 4], ask[4 * m + p], std.simd.f32x4.lane(k, 0), std.simd.f32x4.lane(k, 1)); madd(mut e[o + 4..o + 8], ask[4 * m + p], std.simd.f32x4.lane(k, 2), std.simd.f32x4.lane(k, 3)) }
+        }
+        if (from + 4) * 16 > real { for b in 0u64..4 { for n in 0u64..2 { for u in 0u64..2 {
+            if (from + b) * 16 + 4 * n + l + 8 * u >= real { for m in 0u64..2 { for i in 0u64..2 { e[32 * m + 8 * b + 4 * n + 2 * i + u] = -1.0e30f32 } } }
+        } } } }
+        for m in 0u64..2 { for i in 0u64..2 {
+            // The four threads of a row agree on its loudest score so far.
+            let high = top[2 * m + i]
+            for b in 0u64..4 { for n in 0u64..2 { for u in 0u64..2 { high = std.num.max(high, e[32 * m + 8 * b + 4 * n + 2 * i + u]) } } }
+            high = std.num.max(high, Swift.swap(high, (lane ^ 1u64).to_u32())); high = std.num.max(high, Swift.swap(high, (lane ^ 2u64).to_u32()))
+            let k = quick_exp(top[2 * m + i] - high); top[2 * m + i] = high
+            for j in 0u64..8 { for u in 0u64..2 { c[32 * m + 4 * j + 2 * i + u] = c[32 * m + 4 * j + 2 * i + u] * k } }
+            let all = sum[2 * m + i] * k
+            for b in 0u64..4 { for n in 0u64..2 { for u in 0u64..2 { let o = 32 * m + 8 * b + 4 * n + 2 * i + u; let w = quick_exp(e[o] - high); e[o] = w; all += w } } }
+            sum[2 * m + i] = all
+        } }
+        let more = if from + 4 < len / 16 { from + 4 } else { from }
+        for b in 0u64..4 {
+            let w = [[0u32; 4]; 2]
+            for m in 0u64..2 { for i in 0u64..2 { for n in 0u64..2 { let o = 32 * m + 8 * b + 4 * n + 2 * i; w[m][i + 2 * n] = Unit.halves(e[o], e[o + 1]) } } }
+            for d in 0u64..4 {
+                let v = next; let q = 4 * b + d
+                next = std.simd.f32x4.load_slice(qkv, (if q < 15 { says + std.num.min(from * 4 + q + 1, last) * 128 } else { keys + more * 512 }) + lane * 4)
+                for m in 0u64..2 { let o = 32 * m + 8 * d; madd(mut c[o..o + 4], w[m], std.simd.f32x4.lane(v, 0), std.simd.f32x4.lane(v, 1)); madd(mut c[o + 4..o + 8], w[m], std.simd.f32x4.lane(v, 2), std.simd.f32x4.lane(v, 3)) }
+            }
+        }
+        from += 4
+    }
+    for m in 0u64..2 {
+        let f = [0.0f32; 2]
+        for i in 0u64..2 {
+            let all = sum[2 * m + i]; all = all + Swift.swap(all, (lane ^ 1u64).to_u32()); all = all + Swift.swap(all, (lane ^ 2u64).to_u32())
+            f[i] = gates[(s * len + (up + m) * 16 + g + 8 * i) * 8 + h] * Swift.rcp(all)
+        }
+        for d in 0u64..4 {
+            let o = 32 * m + 8 * d
+            let v = std.simd.f32x4.from_array([half(c[o] * f[0], c[o + 1] * f[0]), half(c[o + 2] * f[1], c[o + 3] * f[1]), half(c[o + 4] * f[0], c[o + 5] * f[0]), half(c[o + 6] * f[1], c[o + 7] * f[1])])
+            std.simd.f32x4.store_slice(v, mut out, (((s * len) / 16 + up + m) * 32 + h * 4 + d) * 128 + lane * 4)
+        }
+    }
+}
+
+/// `x * w + b` added to rows of 256 that lie as `[token][sequence]`; rows that do not exist are left out.
+pub fn t_join(mut near: [f32], x: [f32], w: [f32], b: [f32], mut out: [f32], rows: u64, k: u64, seqs: u64, len: u64, real: u64) needs { Me, Unit } {
+    let c = finer(x, w, rows, k, 256, SLIM_TALL, SLIM); let to = [0u64; 4]; let live = [false; 4]
+    // Everything is read before anything is written: a read waits for writes to the same line of the cache.
+    for q in 0u64..4 {
+        let r = row_of(q / 2, q % 2, SLIM_TALL, SLIM); live[q] = r < rows && r % len < real; to[q] = across(r, seqs, len) * 256
+        if live[q] { for j in 0u64..8 { let o = col_of(j, SLIM); let a = (q / 2 * 8 + j) * 4 + q % 2 * 2; c[a] = out[to[q] + o] + c[a] + b[o]; c[a + 1] = out[to[q] + o + 1] + c[a + 1] + b[o + 1] } }
+    }
+    for q in 0u64..4 { if live[q] { for j in 0u64..8 { let o = to[q] + col_of(j, SLIM); let a = (q / 2 * 8 + j) * 4 + q % 2 * 2; out[o] = c[a]; out[o + 1] = c[a + 1] } } }
+}
+
+/// Columns a group of `t_bend` takes: all of its 1024 fit whole groups.
+pub const BROAD: u64 = 256
+
+/// `f(x * w + b)` for 1024 outputs, into patches: GELU, or tanh if `tanh` is 1. Every `each` rows have weights of their own.
+pub fn t_bend(mut near: [f32], x: [f32], w: [f32], b: [f32], mut out: [f32], rows: u64, k: u64, tanh: u64, each: u64) needs { Me, Unit, Swift } {
+    let set = Me.floor().to_u64() / (each / TALL); let words = weight_words(k, 1024)
+    let c = finer(x, w[set * words..(set + 1) * words], rows, k, 1024, TALL, BROAD); let lane = Me.lane().to_u64() % 32
+    for m in 0u64..2 {
+        let r = row_of(m, 0, TALL, BROAD) / 16
+        if r * 16 < rows { for d in 0u64..4 {
+            let v = [0.0f32; 4]; let o = col_of(2 * d, BROAD); let g = set * 1024
+            for n in 0u64..2 { for i in 0u64..2 {
+                let a = (m * 8 + 2 * d + n) * 4 + 2 * i; let p = c[a] + b[g + o + 8 * n]; let q = c[a + 1] + b[g + o + 8 * n + 1]
+                v[i + 2 * n] = if tanh == 1 { half(quick_tanh(p), quick_tanh(q)) } else { half(quick_gelu(p), quick_gelu(q)) }
+            } }
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(v), mut out, (r * 64 + o / 16) * 128 + lane * 4)
+        } }
+    }
+}
+
+/// What `t_share` has to know about the 64 columns a group takes: their band, the first of them, the band's first word of weights and
+/// first bias, how many columns the band has, and where it lies in a spectrum.
+pub const TASK: u64 = 6
+
+/// The last layers of a net's masks for all bands, whose weights were rearranged in `pairs`: value times sigmoid(gate) into rows
+/// `stride` apart, or on top of what is there if `add` is 1. Every band has `rows` rows of `x`, a multiple of `TALL`.
+pub fn t_share(mut near: [f32], x: [f32], w: [f32], b: [f32], tasks: [f32], mut out: [f32], rows: u64, stride: u64, add: u64) needs { Me, Unit, Swift } {
+    let q = Me.group().to_u64() * TASK; let band = tasks[q].to_u64(); let tile = tasks[q + 1].to_u64() / SLIM; let from = tasks[q + 2].to_u64(); let bias = tasks[q + 3].to_u64(); let n = tasks[q + 4].to_u64(); let at = tasks[q + 5].to_u64()
+    let c = product_at(x[band * rows * 512..(band + 1) * rows * 512], w[from..from + weight_words(1024, n)], rows, 1024, n, TALL, SLIM, tile, 2)
+    // As in `t_join`, reads come first.
+    for m in 0u64..2 { for i in 0u64..2 { for j in 0u64..4 {
+        let r = row_of(m, i, TALL, SLIM); let o = tile * SLIM + 16 * j + 2 * (Me.lane().to_u64() % 4); let a = (m * 8 + 2 * j) * 4 + 2 * i
+        if o < n {
+            let g = bias + o; let to = r * stride + at + o / 2 - o % 16 / 2 + o % 8
+            let u = (c[a] + b[g]) * quick_sigmoid(c[a + 4] + b[g + 8]); let v = (c[a + 1] + b[g + 1]) * quick_sigmoid(c[a + 5] + b[g + 9])
+            c[a] = if add == 1 { out[to] + u } else { u }; c[a + 1] = if add == 1 { out[to + 1] + v } else { v }
+        }
+    } } }
+    for m in 0u64..2 { for i in 0u64..2 { for j in 0u64..4 {
+        let r = row_of(m, i, TALL, SLIM); let o = tile * SLIM + 16 * j + 2 * (Me.lane().to_u64() % 4); let a = (m * 8 + 2 * j) * 4 + 2 * i
+        if o < n { let to = r * stride + at + o / 2 - o % 16 / 2 + o % 8; out[to] = c[a]; out[to + 1] = c[a + 1] }
+    } } }
+}

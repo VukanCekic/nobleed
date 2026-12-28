@@ -1,0 +1,130 @@
+namespace nobleed
+
+// Broken files must be refused with an error, never stop the program.
+
+/// A one-second-or-less mono 16-bit WAV that claims to have `rate`.
+fn wav_at(rate: u64) -> std.Vec<u8> {
+    let o = std.Vec.new<u8>()
+    put32(mut o, 0x46464952); put32(mut o, 44); put32(mut o, 0x45564157)
+    put32(mut o, 0x20746d66); put32(mut o, 16); put16(mut o, 1); put16(mut o, 1); put32(mut o, rate); put32(mut o, rate & 0xffff); put16(mut o, 2); put16(mut o, 16)
+    put32(mut o, 0x61746164); put32(mut o, 8); put32(mut o, 0); put32(mut o, 0)
+    o
+}
+
+test "sample rates nobody records at are refused" {
+    for rate in [0u64, 1u64, 7999u64, 384001u64, 4294967291u64] {
+        let refused = try { let _ = read_wav(wav_at(rate).view_of())?; false } catch { AudioError.UnsupportedRate { rate: _ } => true, _ => false }
+        assert refused
+    }
+    assert read_wav(wav_at(44100).view_of())?.pcm.len() == 8
+}
+
+/// A safetensors file with this header and 16 bytes of data.
+fn tensors(head: str) -> std.Vec<u8> {
+    let o = std.Vec.new<u8>(); let text: [u8] = head
+    put32(mut o, text.len()); put32(mut o, 0)
+    for i in 0u64..text.len() { o.push(text[i]) }
+    for _ in 0u64..16 { o.push(0u8) }
+    o
+}
+
+fn opens(move file: std.Vec<u8>) -> bool { try { let _ = open_checkpoint(move file)?; true } catch { _ => false } }
+
+test "broken model headers are refused" {
+    assert opens(tensors("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}"))
+    assert !opens(tensors("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,17]}}"))
+    assert !opens(tensors("{\"a\":{\"dtype\":\"F32\"}}"))
+    assert !opens(tensors("{\"a\":{\"F32\"}}"))
+    assert !opens(tensors("{\"a\":{\"dtype\":\"F32\",\"data_offsets\":[0,1000000000000000000000000]}}"))
+    assert !opens(tensors("{\"a"))
+}
+
+/// A zip with one stored member `x/data.pkl` holding `body`; `local` is where its directory says the member starts.
+fn zipped(body: [u8], local: u64) -> std.Vec<u8> {
+    let o = std.Vec.new<u8>(); let name: [u8] = "x/data.pkl"
+    put32(mut o, 0x04034b50); for _ in 0u64..11 { put16(mut o, 0) }; put16(mut o, name.len()); put16(mut o, 0)
+    for i in 0u64..name.len() { o.push(name[i]) }
+    for i in 0u64..body.len() { o.push(body[i]) }
+    let at = o.len()
+    put32(mut o, 0x02014b50); for _ in 0u64..10 { put16(mut o, 0) }; put32(mut o, body.len()); put16(mut o, name.len())
+    for _ in 0u64..6 { put16(mut o, 0) }; put32(mut o, local)
+    for i in 0u64..name.len() { o.push(name[i]) }
+    put32(mut o, 0x06054b50); put16(mut o, 0); put16(mut o, 0); put16(mut o, 1); put16(mut o, 1); put32(mut o, 46 + name.len()); put32(mut o, at); put16(mut o, 0)
+    o
+}
+
+test "broken zips and pickles are refused" {
+    assert opens(zipped([46u8], 0))
+    assert !opens(zipped([46u8], 4000000000))
+    // A text that says it is longer than the file, a length cut off, and one without its byte.
+    assert !opens(zipped([88u8, 255u8, 255u8, 255u8, 255u8], 0))
+    assert !opens(zipped([88u8, 1u8], 0))
+    assert !opens(zipped([138u8], 0))
+    // A name that never ends stops at the end of the pickle.
+    assert opens(zipped([99u8, 65u8], 0))
+}
+
+/// A zip as PyTorch writes one: each member is a name and its bytes.
+fn zip_of(names: [str], bodies: std.Vec<std.Vec<u8>>) -> std.Vec<u8> {
+    let o = std.Vec.new<u8>(); let starts = std.Vec.new<u64>()
+    for m in 0u64..names.len() {
+        let name: [u8] = names[m]; starts.push(o.len())
+        put32(mut o, 0x04034b50); for _ in 0u64..11 { put16(mut o, 0) }; put16(mut o, name.len()); put16(mut o, 0)
+        for i in 0u64..name.len() { o.push(name[i]) }
+        for i in 0u64..bodies[m].len() { o.push(bodies[m][i]) }
+    }
+    let at = o.len()
+    for m in 0u64..names.len() {
+        let name: [u8] = names[m]
+        put32(mut o, 0x02014b50); for _ in 0u64..10 { put16(mut o, 0) }; put32(mut o, bodies[m].len()); put16(mut o, name.len())
+        for _ in 0u64..6 { put16(mut o, 0) }; put32(mut o, starts[m])
+        for i in 0u64..name.len() { o.push(name[i]) }
+    }
+    let size = o.len() - at
+    put32(mut o, 0x06054b50); put16(mut o, 0); put16(mut o, 0); put16(mut o, names.len()); put16(mut o, names.len()); put32(mut o, size); put32(mut o, at); put16(mut o, 0)
+    o
+}
+
+fn say(mut o: std.Vec<u8>, text: str) { let b: [u8] = text; o.push(88u8); put32(mut o, b.len()); for i in 0u64..b.len() { o.push(b[i]) } }
+
+test "checkpoints hold half or 32-bit floats, and tensors may share a storage" {
+    let p = std.Vec.new<u8>(); let wide = std.Vec.new<u8>(); let half = std.Vec.new<u8>()
+    // "a": key "0", noted as number 1, four values. "b": key "1", two values. "c": key fetched back from note 1.
+    say(mut p, "a"); say(mut p, "0"); for x in [113u8, 1u8, 75u8, 4u8, 81u8] { p.push(x) }
+    say(mut p, "b"); say(mut p, "1"); for x in [75u8, 2u8, 81u8] { p.push(x) }
+    say(mut p, "c"); for x in [104u8, 1u8, 77u8, 4u8, 0u8, 81u8, 46u8] { p.push(x) }
+    for v in [1.5f32, -2.0f32, 0.1f32, 3.0f32] { put32(mut wide, std.f32.to_bits(v).to_u64()) }
+    put16(mut half, 0x3c00); put16(mut half, 0xc000)
+    let c = open_checkpoint(zip_of(["x/data.pkl", "x/data/0", "x/data/1"], [move p, move wide, move half]))?
+    for n in ["a", "c"] { let v = c.tensor(n, 4)?; assert v[0] == 1.5f32 && v[1] == -2.0f32 && v[2] == 0.1f32 && v[3] == 3.0f32 }
+    let b = c.tensor("b", 2)?
+    assert b[0] == 1.0f32 && b[1] == -2.0f32
+}
+
+test "a checkpoint saved from a card names its tensors like any other" {
+    let p = std.Vec.new<u8>(); let wide = std.Vec.new<u8>()
+    // Every storage says where it was, as a text of its own each time; the second tensor fetches its key back.
+    say(mut p, "a.weight"); say(mut p, "storage"); say(mut p, "0"); p.push(113u8); p.push(1u8); say(mut p, "cuda:0"); for x in [75u8, 2u8, 81u8] { p.push(x) }
+    say(mut p, "b"); for x in [104u8, 1u8] { p.push(x) }; say(mut p, "cuda:0"); for x in [75u8, 2u8, 81u8, 46u8] { p.push(x) }
+    for v in [1.5f32, -2.0f32] { put32(mut wide, std.f32.to_bits(v).to_u64()) }
+    let c = open_checkpoint(zip_of(["x/data.pkl", "x/data/0"], [move p, move wide]))?
+    for n in ["a.weight", "b"] { let v = c.tensor(n, 2)?; assert v[0] == 1.5f32 && v[1] == -2.0f32 }
+    assert !c.has("cuda:0")
+}
+
+test "a layer made wider with zeros gives what it gave before" {
+    let p = std.Vec.new<u8>(); let w = std.Vec.new<u8>(); let b = std.Vec.new<u8>()
+    say(mut p, "l.weight"); say(mut p, "0"); for x in [75u8, 60u8, 81u8] { p.push(x) }
+    say(mut p, "l.bias"); say(mut p, "1"); for x in [75u8, 20u8, 81u8, 46u8] { p.push(x) }
+    for i in 0u64..60 { put32(mut w, std.f32.to_bits((i * 37 % 23).to_f32() * 0.25f32 - 2.0f32).to_u64()) }
+    for i in 0u64..20 { put32(mut b, std.f32.to_bits(i.to_f32() - 9.5f32).to_u64()) }
+    let c = open_checkpoint(zip_of(["x/data.pkl", "x/data/0", "x/data/1"], [move p, move w, move b]))?
+    // 3 inputs and 20 outputs in two halves, as if there were 24 inputs; then as if there were 40 outputs in one piece.
+    let x = std.Vec.filled<f32>(24, 0.0f32); x[0] = 1.5f32; x[1] = -0.5f32; x[2] = 0.75f32
+    for parts in [2u64, 1u64] {
+        let l = Lin.flat(c, "l", 3, 20, parts, true)?; let y = std.Vec.filled<f32>(l.w.n, 0.0f32); l.into(x.view_of()[0..8], 1, mut y.view_of_mut())
+        let m = Lin.widened(c, "l", 3, 20, parts, 24, if parts == 1 { 40 } else { 20 })?; let z = std.Vec.filled<f32>(m.w.n, 0.0f32); m.into(x.view_of(), 1, mut z.view_of_mut())
+        assert m.w.k == 24 && m.w.n == (if parts == 1 { 40u64 } else { 32u64 })
+        for i in 0u64..z.len() { assert z[i] == (if i < y.len() { y[i] } else { 0.0f32 }) }
+    }
+}

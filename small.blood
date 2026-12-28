@@ -1,0 +1,146 @@
+namespace nobleed
+
+// Matrix products in 8-bit whole numbers. Each input row is scaled so its loudest value becomes 127 and
+// each output's weights likewise; one instruction then does 64 multiply-adds instead of 8 or 16.
+
+/// Weights as panels of 16 outputs by groups of 4 inputs; `k` must be a multiple of 32. Group `p` holds inputs `p`, `p + g`, `p + 2g`
+/// and `p + 3g` (`g = k / 4`), so a row of inputs can be packed without shuffling.
+pub struct Small { k: u64, n: u64, data: std.Vec<i8>, scale: std.Vec<f32>, shift: std.Vec<i32> }
+
+pub fn Small.none() -> Small { Small { k: 0, n: 0, data: std.Vec.new<i8>(), scale: std.Vec.new<f32>(), shift: std.Vec.new<i32>() } }
+
+pub fn Small.from(w: Packed) -> Small {
+    assert w.k % 32 == 0
+    let k = w.k; let g = k / 4; let wide = (w.n + 15) / 16 * 16
+    let data = std.Vec.filled<i8>(k * wide, 0i8); let scale = std.Vec.filled<f32>(wide, 0.0f32); let shift = std.Vec.filled<i32>(wide, 0i32)
+    for j in 0u64..wide {
+        let top: f32 = 0.0f32
+        for p in 0u64..k { let v = w.data[(j / 16 * k + p) * 16 + j % 16].abs(); if v > top { top = v } }
+        if top == 0.0f32 { continue }
+        let s = 127.0f32 / top; let sum: i32 = 0i32
+        for p in 0u64..k {
+            let q = (w.data[(j / 16 * k + p) * 16 + j % 16] * s).round().to_i32()
+            sum += q
+            data[(j / 16 * g + p % g) * 64 + j % 16 * 4 + p / g] = q.to_i8()
+        }
+        scale[j] = top / 127.0f32; shift[j] = sum * 128i32
+    }
+    Small { k: k, n: w.n, data: move data, scale: move scale, shift: move shift }
+}
+
+/// Rounds one row to 0..=255 around 128, four values to a word, and returns what a step is worth.
+@overflow(wrap)
+fn squeeze(x: [f32], from: u64, k: u64, mut out: [i32], to: u64) -> f32 {
+    let v = x[from..from + k]
+    let top = all(0.0f32); let i: u64 = 0
+    while i < k { let y = ld(v, i); top = std.simd.f32x8.max(top, std.simd.f32x8.max(y, -y)); i += 8 }
+    let m = std.simd.f32x8.reduce_max(top)
+    let s = all(if m > 0.0f32 { 127.0f32 / m } else { 0.0f32 })
+    // 1.5 * 2^23 + 128: the sum's lowest byte is the rounded value plus 128.
+    let bias = all(12583040.0f32); let low = std.simd.i32x8.splat(255i32); let g = k / 4
+    i = 0
+    while i < g {
+        let a = bits_of(ld(v, i).fma(s, bias)) & low; let b = bits_of(ld(v, g + i).fma(s, bias)) & low
+        let c = bits_of(ld(v, 2 * g + i).fma(s, bias)) & low; let d = bits_of(ld(v, 3 * g + i).fma(s, bias))
+        let w = a | (b << std.simd.i32x8.splat(8i32)) | (c << std.simd.i32x8.splat(16i32)) | (d << std.simd.i32x8.splat(24i32))
+        std.simd.i32x8.store_slice(w, mut out, to + i)
+        i += 8
+    }
+    m / 127.0f32
+}
+
+@inline(always)
+fn four(x: i32) -> simd<u8, 64> {
+    let raw: [u8; 64] = [0u8; 64]
+    std.simd.i32x16.store(std.simd.i32x16.splat(x), mut raw, 0)
+    std.simd.u8x64.load(raw, 0)
+}
+
+/// Sums of 8 input rows against one panel.
+@inline(never)
+fn dots8(a: [i32], ra: u64, w: [i8], g: u64, mut out: [i32]) {
+    let r0 = a[0..g]; let r1 = a[ra..ra + g]; let r2 = a[2 * ra..2 * ra + g]; let r3 = a[3 * ra..3 * ra + g]
+    let r4 = a[4 * ra..4 * ra + g]; let r5 = a[5 * ra..5 * ra + g]; let r6 = a[6 * ra..6 * ra + g]; let r7 = a[7 * ra..7 * ra + g]
+    let ws = w[0..64 * g]
+    let z = std.simd.i32x16.splat(0i32)
+    let s0 = z; let s1 = z; let s2 = z; let s3 = z; let s4 = z; let s5 = z; let s6 = z; let s7 = z
+    for p in 0u64..g {
+        let y = std.simd.i8x64.load_slice(ws, 64 * p)
+        s0 = std.simd.u8x64.usdot(s0, four(r0[p]), y); s1 = std.simd.u8x64.usdot(s1, four(r1[p]), y)
+        s2 = std.simd.u8x64.usdot(s2, four(r2[p]), y); s3 = std.simd.u8x64.usdot(s3, four(r3[p]), y)
+        s4 = std.simd.u8x64.usdot(s4, four(r4[p]), y); s5 = std.simd.u8x64.usdot(s5, four(r5[p]), y)
+        s6 = std.simd.u8x64.usdot(s6, four(r6[p]), y); s7 = std.simd.u8x64.usdot(s7, four(r7[p]), y)
+    }
+    std.simd.i32x16.store_slice(s0, mut out, 0); std.simd.i32x16.store_slice(s1, mut out, 16)
+    std.simd.i32x16.store_slice(s2, mut out, 32); std.simd.i32x16.store_slice(s3, mut out, 48)
+    std.simd.i32x16.store_slice(s4, mut out, 64); std.simd.i32x16.store_slice(s5, mut out, 80)
+    std.simd.i32x16.store_slice(s6, mut out, 96); std.simd.i32x16.store_slice(s7, mut out, 112)
+}
+
+@inline(never)
+fn dots1(a: [i32], w: [i8], g: u64, mut out: [i32]) {
+    let r = a[0..g]; let ws = w[0..64 * g]
+    let s = std.simd.i32x16.splat(0i32)
+    for p in 0u64..g { s = std.simd.u8x64.usdot(s, four(r[p]), std.simd.i8x64.load_slice(ws, 64 * p)) }
+    std.simd.i32x16.store_slice(s, mut out, 0)
+}
+
+/// `out += x * w` for `rows` contiguous rows, like `mul`.
+@overflow(wrap)
+pub fn small_mul(x: [f32], rows: u64, w: Small, mut out: [f32]) {
+    let g = w.k / 4; let n = w.n
+    let a = std.Vec.filled<i32>(rows * g, 0i32); let step = std.Vec.filled<f32>(rows, 0.0f32)
+    for r in 0u64..rows { step[r] = squeeze(x, r * w.k, w.k, mut a.view_of_mut(), r * g) }
+    let sums: [i32; 128] = [0i32; 128]
+    let j: u64 = 0
+    while j < n {
+        let panel = w.data.view_of()[j * w.k..(j + 16) * w.k]
+        let r: u64 = 0
+        while r < rows {
+            let m = if rows - r >= 8 { 8u64 } else { 1u64 }
+            if m == 8 { dots8(a.view_of()[r * g..(r + 8) * g], g, panel, g, mut sums) } else { dots1(a.view_of()[r * g..(r + 1) * g], panel, g, mut sums) }
+            for q in 0u64..m {
+                let e = all(step[r + q])
+                for h in 0u64..2 {
+                    let o = (r + q) * n + j + 8 * h
+                    if j + 8 * h + 8 > n { continue }
+                    let v = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(sums, 16 * q + 8 * h) - std.simd.i32x8.load_slice(w.shift.view_of(), j + 8 * h))
+                    std.simd.f32x8.store_slice((v * ld(w.scale.view_of(), j + 8 * h)).fma(e, ld(out, o)), mut out, o)
+                }
+            }
+            r += m
+        }
+        j += 16
+    }
+}
+
+/// Whether this build's 8-bit products beat its full ones here: true with AVX-512 VNNI instructions,
+/// false on a plain AVX2 build. Takes a few milliseconds.
+pub fn small_wins() -> bool {
+    let w = Packed { k: 576, n: 576, data: std.Vec.filled<f32>(576 * 576, 0.5f32) }
+    let s = Small.from(w)
+    let x = std.Vec.filled<f32>(48 * 576, 0.25f32); let y = std.Vec.filled<f32>(48 * 576, 0.0f32)
+    let best = [std.u64.MAX; 2]
+    for _ in 0u64..4 {
+        let a = std.perf.now_ns()
+        small_mul(x.view_of(), 48, s, mut y.view_of_mut())
+        let b = std.perf.now_ns()
+        mul(x.view_of(), 0, 576, 48, w, mut y.view_of_mut(), 0, 576)
+        let c = std.perf.now_ns()
+        best[0] = std.num.min(best[0], b - a); best[1] = std.num.min(best[1], c - b)
+    }
+    y[0].black_box()
+    best[0] < best[1]
+}
+
+test "8-bit products stay within a rounding step of the real ones" {
+    let k: u64 = 64; let n: u64 = 32
+    let src = std.Vec.with_capacity<f32>(k * n); let x = std.Vec.with_capacity<f32>(9 * k)
+    for i in 0u64..k * n { src.push(((i * 37 % 101).to_f64() / 50.0 - 1.0).to_f32()) }
+    for i in 0u64..9 * k { x.push(((i * 53 % 89).to_f64() / 44.0 - 1.0).to_f32()) }
+    let w = pack(src.view_of(), k, n)
+    let a = std.Vec.filled<f32>(9 * n, 1.0f32); let b = a.clone()
+    mul(x.view_of(), 0, k, 9, w, mut a.view_of_mut(), 0, n)
+    small_mul(x.view_of(), 9, Small.from(w), mut b.view_of_mut())
+    for i in 0u64..9 * n { assert (a[i] - b[i]).abs() < 0.25f32 }
+}

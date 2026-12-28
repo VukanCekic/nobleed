@@ -1,0 +1,129 @@
+namespace nobleed
+
+// Splits a 2-second, 48 kHz stereo window into 128 overlapping bands, each slowed down to 800 Hz, and
+// puts them back together. The filters are the model's own. They are applied to one long spectrum per
+// channel instead of 128 separate convolutions, which gives the same samples for far less work.
+
+pub const WINDOW: u64 = 96000
+pub const BANDS: u64 = 128
+/// Samples per band and window.
+const SLOW: u64 = 1600
+const FACTOR: u64 = 60
+/// Long enough for a window plus the 48000-tap filters.
+const LONG: u64 = 144000
+const FOLD: u64 = 2400
+/// Spectrum lines each side of a band's centre that the smoothing filter lets through.
+const REACH: u64 = 1300
+const EDGE: u64 = 2 * REACH
+
+pub struct Bands { whole: Plan, long: Plan, fold: Plan, split: std.Vec<f32>, join: std.Vec<f32>, centre: std.Vec<u64>, down: std.Vec<f32>, up: std.Vec<f32> }
+
+pub fn Bands.load(c: Checkpoint) -> Bands needs { std.tasks.Tasks } fails { ModelError } {
+    let w = c.tensor("sb_filter.w", BANDS * 48000)?
+    let smooth = c.tensor("sb_filter.up", 12000)?
+    // The file's centres differ from the mel formula by up to 0.3 Hz, and the layers were saved with them.
+    let fc = std.Vec.new<f64>()
+    for f in c.tensor("sb_filter.f_center", BANDS)? { fc.push(f.to_f64()) }
+    let long = Plan.new(LONG)
+    let centre = std.Vec.new<u64>(); let off = std.Vec.new<f64>()
+    for k in 0u64..BANDS { let d = fc[k] * 3.0; centre.push(d.round().to_u64()); off.push((d - d.round()) / LONG.to_f64()) }
+    let split = std.Vec.filled<f32>(BANDS * LONG, 0.0f32); let join = std.Vec.filled<f32>(BANDS * EDGE, 0.0f32)
+    // Both filters are symmetric, so their spectra are real and one transform serves two bands.
+    std.tasks.par_for_chunks_mut<f32>(mut split.view_of_mut(), 2 * LONG, { ci: u64, mut part: [f32] =>
+        let xr = std.Vec.filled<f32>(LONG, 0.0f32); let xi = xr.clone(); let yr = xr.clone(); let yi = xr.clone()
+        for i in 1u64..48000 { let o = (i + LONG - 24000) % LONG; xr[o] = w[2 * ci * 48000 + i]; xi[o] = w[(2 * ci + 1) * 48000 + i] }
+        long.run(mut xr.view_of_mut(), mut xi.view_of_mut(), mut yr.view_of_mut(), mut yi.view_of_mut())
+        for i in 0u64..LONG { part[i] = xr[i] / 144000.0f32; part[LONG + i] = xi[i] / 144000.0f32 }
+    })
+    std.tasks.par_for_chunks_mut<f32>(mut join.view_of_mut(), EDGE, { k: u64, mut part: [f32] =>
+        let xr = std.Vec.filled<f32>(LONG, 0.0f32); let xi = xr.clone(); let yr = xr.clone(); let yi = xr.clone()
+        for i in 1u64..12000 {
+            let o = (i + LONG - 6000) % LONG; let a = TAU * off[k] * (i.to_f64() - 6000.0)
+            xr[o] = (smooth[i].to_f64() * a.cos()).to_f32(); xi[o] = (smooth[i].to_f64() * a.sin()).to_f32()
+        }
+        long.run(mut xr.view_of_mut(), mut xi.view_of_mut(), mut yr.view_of_mut(), mut yi.view_of_mut())
+        for i in 0u64..EDGE { part[i] = xr[(i + LONG - REACH) % LONG] * 60.0f32 / 144000.0f32 }
+    })
+    let down = std.Vec.with_capacity<f32>(BANDS * SLOW * 2); let up = std.Vec.with_capacity<f32>(BANDS * SLOW * 2)
+    for k in 0u64..BANDS { for l in 0u64..SLOW {
+        let t = (l * FACTOR).to_f64()
+        let turns = fc[k] * t / 48000.0; let a = -TAU * (turns - turns.floor()); let b = TAU * off[k] * t
+        down.push(a.cos().to_f32()); down.push(a.sin().to_f32()); up.push(b.cos().to_f32()); up.push(b.sin().to_f32())
+    } }
+    Bands { whole: Plan.new(WINDOW), long: move long, fold: Plan.new(FOLD), split: move split, join: move join, centre: move centre, down: move down, up: move up }
+}
+
+/// The long spectrum of both channels, positive frequencies only: `[channel][re | im][LONG]`.
+pub fn Bands.spectrum(b: Bands, mix: [f32]) -> std.Vec<f32> needs { std.tasks.Tasks } {
+    let out = std.Vec.filled<f32>(4 * LONG, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), 2 * LONG, { ch: u64, mut part: [f32] =>
+        let xr = std.Vec.filled<f32>(LONG, 0.0f32); let xi = xr.clone(); let yr = xr.clone(); let yi = xr.clone()
+        for i in 0u64..WINDOW { xr[i] = mix[2 * i + ch] }
+        b.whole.run(mut xr.slice_mut(0, WINDOW), mut xi.slice_mut(0, WINDOW), mut yr.slice_mut(0, WINDOW), mut yi.slice_mut(0, WINDOW))
+        let g = 1.0f32 / WINDOW.to_f32()
+        for i in 0u64..WINDOW {
+            let k = if i == 0 || i == WINDOW / 2 { g } else if i < WINDOW / 2 { 2.0f32 * g } else { 0.0f32 }
+            xr[i] = xr[i] * k; xi[i] = xi[i] * k
+        }
+        b.whole.run(mut xi.slice_mut(0, WINDOW), mut xr.slice_mut(0, WINDOW), mut yi.slice_mut(0, WINDOW), mut yr.slice_mut(0, WINDOW))
+        for i in WINDOW..LONG { xr[i] = 0.0f32; xi[i] = 0.0f32 }
+        b.long.run(mut xr.view_of_mut(), mut xi.view_of_mut(), mut yr.view_of_mut(), mut yi.view_of_mut())
+        for i in 0u64..LONG { part[i] = xr[i]; part[LONG + i] = xi[i] }
+    })
+    out
+}
+
+/// Band `k` of channel `ch`, as 1600 complex samples (re, im interleaved).
+pub fn Bands.take(b: Bands, spec: [f32], ch: u64, k: u64, mut out: [f32]) {
+    let zr = [0.0f32; 2400]; let zi = [0.0f32; 2400]; let yr = [0.0f32; 2400]; let yi = [0.0f32; 2400]
+    let h = b.split.view_of()[k * LONG..(k + 1) * LONG]
+    let xr = spec[2 * ch * LONG..(2 * ch + 1) * LONG]; let xi = spec[(2 * ch + 1) * LONG..(2 * ch + 2) * LONG]
+    for s in 0u64..LONG / FOLD {
+        let i: u64 = 0
+        while i < FOLD {
+            let g = ld(h, s * FOLD + i)
+            std.simd.f32x8.store_slice(g.fma(ld(xr, s * FOLD + i), ld(zr, i)), mut zr, i)
+            std.simd.f32x8.store_slice(g.fma(ld(xi, s * FOLD + i), ld(zi, i)), mut zi, i)
+            i += 8
+        }
+    }
+    b.fold.run(mut zi, mut zr, mut yi, mut yr)
+    let w = b.down.view_of()[2 * k * SLOW..2 * (k + 1) * SLOW]
+    for l in 0u64..SLOW {
+        out[2 * l] = zr[l] * w[2 * l] - zi[l] * w[2 * l + 1]; out[2 * l + 1] = zr[l] * w[2 * l + 1] + zi[l] * w[2 * l]
+    }
+}
+
+/// Turns one band's 1600 complex samples back into its slice of the long spectrum: `[re | im][EDGE]`.
+pub fn Bands.give(b: Bands, x: [f32], k: u64, mut out: [f32]) {
+    let zr = [0.0f32; 2400]; let zi = [0.0f32; 2400]; let yr = [0.0f32; 2400]; let yi = [0.0f32; 2400]
+    let w = b.up.view_of()[2 * k * SLOW..2 * (k + 1) * SLOW]
+    for l in 0u64..SLOW {
+        zr[l] = x[2 * l] * w[2 * l] - x[2 * l + 1] * w[2 * l + 1]; zi[l] = x[2 * l] * w[2 * l + 1] + x[2 * l + 1] * w[2 * l]
+    }
+    b.fold.run(mut zr, mut zi, mut yr, mut yi)
+    let u = b.join.view_of()[k * EDGE..(k + 1) * EDGE]
+    let q = FOLD - REACH
+    for i in 0u64..EDGE { out[i] = zr[q] * u[i]; out[EDGE + i] = zi[q] * u[i]; q += 1; if q == FOLD { q = 0 } }
+}
+
+/// Sums the bands of outputs `s` and `s + 1` and writes both as interleaved stereo.
+/// `parts` is `[band][output][re | im][EDGE]` with `outs` outputs per band.
+pub fn Bands.join_pair(b: Bands, parts: [f32], outs: u64, s: u64, mut out: [f32]) {
+    let ar = std.Vec.filled<f32>(LONG, 0.0f32); let ai = ar.clone(); let br = ar.clone(); let bi = ar.clone()
+    for k in 0u64..BANDS {
+        let p = parts[(k * outs + s) * 2 * EDGE..(k * outs + s + 2) * 2 * EDGE]
+        for i in 0u64..EDGE {
+            let o = (b.centre[k] + LONG - REACH + i) % LONG
+            ar[o] += p[i]; ai[o] += p[EDGE + i]; br[o] += p[2 * EDGE + i]; bi[o] += p[3 * EDGE + i]
+        }
+    }
+    // Keeping only the real part of two signals leaves room for both in one inverse transform.
+    let zr = ar.clone(); let zi = ar.clone()
+    for i in 0u64..LONG {
+        let j = (LONG - i) % LONG
+        zr[i] = 0.5f32 * (ar[i] + ar[j] - bi[i] + bi[j]); zi[i] = 0.5f32 * (ai[i] - ai[j] + br[i] + br[j])
+    }
+    b.long.run(mut zi.view_of_mut(), mut zr.view_of_mut(), mut ai.view_of_mut(), mut ar.view_of_mut())
+    for i in 0u64..WINDOW { out[2 * i] = zr[i]; out[2 * i + 1] = zi[i] }
+}

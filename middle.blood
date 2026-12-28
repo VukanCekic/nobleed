@@ -1,0 +1,144 @@
+namespace nobleed
+
+// Matrix products in 16-bit whole numbers, between the 8-bit ones of `small.blood` and full precision: twice the
+// multiply-adds of floats per instruction, and about as exact as half precision. Sums are kept in 32 bits, and weights are scaled
+// so that no sum can run over, whatever the input.
+
+/// Loudest value of a scaled input row.
+const LOUD: f32 = 8191.0f32
+/// The most that a sum's weights may add up to: `LOUD` times this, with 128 more for rounding, still fits 32 bits.
+const HEAVY: f32 = 262000.0f32
+/// Pairs of inputs summed up before the sum is turned into a float.
+const PAIRS: u64 = 128
+
+/// Weights as panels of 16 outputs by pairs of inputs; `k` must be a multiple of 16. Pair `p` holds inputs `p` and `p + k / 2`, so a
+/// row of inputs can be packed without shuffling.
+pub struct Middle { k: u64, n: u64, data: std.Vec<i16>, scale: std.Vec<f32> }
+
+pub fn Middle.none() -> Middle { Middle { k: 0, n: 0, data: std.Vec.new<i16>(), scale: std.Vec.new<f32>() } }
+
+pub fn Middle.from(w: Packed) -> Middle {
+    assert w.k % 16 == 0
+    let k = w.k; let g = k / 2; let wide = (w.n + 15) / 16 * 16
+    let data = std.Vec.filled<i16>(k * wide, 0i16); let scale = std.Vec.filled<f32>(wide, 0.0f32)
+    for j in 0u64..wide {
+        let col = w.data.view_of()[j / 16 * k * 16..(j / 16 + 1) * k * 16]; let x = j % 16
+        // The loudest weight, and the most that the weights of one sum add up to.
+        let top: f32 = 0.0f32; let most: f32 = 0.0f32; let sum: f32 = 0.0f32
+        for p in 0u64..g {
+            if p % PAIRS == 0 { sum = 0.0f32 }
+            let a = col[p * 16 + x].abs(); let b = col[(g + p) * 16 + x].abs()
+            top = std.num.max(top, std.num.max(a, b)); sum += a + b; most = std.num.max(most, sum)
+        }
+        if top == 0.0f32 { continue }
+        let s = std.num.min(HEAVY / most, 32767.0f32 / top)
+        for p in 0u64..g {
+            let to = (j / 16 * g + p) * 32 + 2 * x
+            data[to] = (col[p * 16 + x] * s).round().to_i32().to_i16(); data[to + 1] = (col[(g + p) * 16 + x] * s).round().to_i32().to_i16()
+        }
+        scale[j] = 1.0f32 / s
+    }
+    Middle { k: k, n: w.n, data: move data, scale: move scale }
+}
+
+/// Rows of inputs as pairs of 16-bit numbers in one word, and what a step of each row is worth.
+@overflow(wrap)
+fn pair_up(x: [f32], rows: u64, k: u64, mut out: [i32], mut step: [f32]) {
+    let g = k / 2; let bias = all(12582912.0f32); let low = std.simd.i32x8.splat(65535i32); let up = std.simd.i32x8.splat(16i32)
+    for r in 0u64..rows {
+        let v = x[r * k..(r + 1) * k]; let top = all(0.0f32); let i: u64 = 0
+        while i < k { let y = ld(v, i); top = std.simd.f32x8.max(top, std.simd.f32x8.max(y, -y)); i += 8 }
+        let m = std.simd.f32x8.reduce_max(top); let s = all(if m > 0.0f32 { LOUD / m } else { 0.0f32 }); i = 0
+        while i < g {
+            // 1.5 * 2^23 more, a float's low bits are the rounded number itself.
+            let a = bits_of(ld(v, i).fma(s, bias)) & low; let b = bits_of(ld(v, g + i).fma(s, bias)) << up
+            std.simd.i32x8.store_slice(a | b, mut out, r * g + i)
+            i += 8
+        }
+        step[r] = m / LOUD
+    }
+}
+
+@inline(always)
+fn two(x: i32) -> simd<i16, 16> {
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(std.simd.i32x8.splat(x), mut raw, 0)
+    std.simd.i16x16.load(raw, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn more(s: simd<i32, 8>, a: simd<i16, 16>, w: simd<i16, 16>) -> simd<i32, 8> { s + std.simd.i16x16.madd(a, w) }
+
+/// Sums of 6 rows of `g` pairs, `ra` apart, against one panel.
+@inline(never)
+fn pairs6(a: [i32], ra: u64, w: [i16], g: u64, mut out: [i32]) {
+    let r0 = a[0..g]; let r1 = a[ra..ra + g]; let r2 = a[2 * ra..2 * ra + g]; let r3 = a[3 * ra..3 * ra + g]; let r4 = a[4 * ra..4 * ra + g]; let r5 = a[5 * ra..5 * ra + g]
+    let ws = w[0..32 * g]; let z = std.simd.i32x8.splat(0i32)
+    let x0 = z; let y0 = z; let x1 = z; let y1 = z; let x2 = z; let y2 = z; let x3 = z; let y3 = z; let x4 = z; let y4 = z; let x5 = z; let y5 = z
+    for p in 0u64..g {
+        let u = std.simd.i16x16.load_slice(ws, 32 * p); let v = std.simd.i16x16.load_slice(ws, 32 * p + 16)
+        let a0 = two(r0[p]); x0 = more(x0, a0, u); y0 = more(y0, a0, v)
+        let a1 = two(r1[p]); x1 = more(x1, a1, u); y1 = more(y1, a1, v)
+        let a2 = two(r2[p]); x2 = more(x2, a2, u); y2 = more(y2, a2, v)
+        let a3 = two(r3[p]); x3 = more(x3, a3, u); y3 = more(y3, a3, v)
+        let a4 = two(r4[p]); x4 = more(x4, a4, u); y4 = more(y4, a4, v)
+        let a5 = two(r5[p]); x5 = more(x5, a5, u); y5 = more(y5, a5, v)
+    }
+    std.simd.i32x8.store_slice(x0, mut out, 0); std.simd.i32x8.store_slice(y0, mut out, 8)
+    std.simd.i32x8.store_slice(x1, mut out, 16); std.simd.i32x8.store_slice(y1, mut out, 24)
+    std.simd.i32x8.store_slice(x2, mut out, 32); std.simd.i32x8.store_slice(y2, mut out, 40)
+    std.simd.i32x8.store_slice(x3, mut out, 48); std.simd.i32x8.store_slice(y3, mut out, 56)
+    std.simd.i32x8.store_slice(x4, mut out, 64); std.simd.i32x8.store_slice(y4, mut out, 72)
+    std.simd.i32x8.store_slice(x5, mut out, 80); std.simd.i32x8.store_slice(y5, mut out, 88)
+}
+
+@inline(never)
+fn pairs1(a: [i32], w: [i16], g: u64, mut out: [i32]) {
+    let r = a[0..g]; let ws = w[0..32 * g]; let x = std.simd.i32x8.splat(0i32); let y = x
+    for p in 0u64..g { let a0 = two(r[p]); x = more(x, a0, std.simd.i16x16.load_slice(ws, 32 * p)); y = more(y, a0, std.simd.i16x16.load_slice(ws, 32 * p + 16)) }
+    std.simd.i32x8.store_slice(x, mut out, 0); std.simd.i32x8.store_slice(y, mut out, 8)
+}
+
+/// `out += x * w` for rows from `pair_up` and the outputs `from..to`, whole panels unless `to` is the last output. Rows of `out` are `stride` apart.
+pub fn middle_raw(a: [i32], step: [f32], rows: u64, w: Middle, from: u64, to: u64, mut out: [f32], stride: u64) {
+    let g = w.k / 2; let sums: [i32; 96] = [0i32; 96]; let p: u64 = 0; let data = w.data.view_of(); let scale = w.scale.view_of()
+    while p < g {
+        let some = std.num.min(PAIRS, g - p); let j = from
+        while j < to {
+            let panel = data[(j / 16 * g + p) * 32..(j / 16 * g + p + some) * 32]; let r: u64 = 0
+            while r < rows {
+                let m = if rows - r >= 6 { 6u64 } else { 1u64 }
+                if m == 6 { pairs6(a[r * g + p..(r + 5) * g + p + some], g, panel, some, mut sums) } else { pairs1(a[r * g + p..r * g + p + some], panel, some, mut sums) }
+                for q in 0u64..m { let e = all(step[r + q]); for h in 0u64..2 {
+                    let o = (r + q) * stride + j - from + 8 * h
+                    if j + 8 * h + 8 <= to { std.simd.f32x8.store_slice((std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(sums, 16 * q + 8 * h)) * ld(scale, j + 8 * h)).fma(e, ld(out, o)), mut out, o) }
+                } }
+                r += m
+            }
+            j += 16
+        }
+        p += some
+    }
+}
+
+/// `out += x * w` for `rows` contiguous rows, like `mul`.
+pub fn middle_mul(x: [f32], rows: u64, w: Middle, mut out: [f32]) {
+    let a = std.Vec.filled<i32>(rows * w.k / 2, 0i32); let step = std.Vec.filled<f32>(rows, 0.0f32)
+    pair_up(x, rows, w.k, mut a.view_of_mut(), mut step.view_of_mut())
+    middle_raw(a.view_of(), step.view_of(), rows, w, 0, w.n, mut out, w.n)
+}
+
+test "16-bit products stay close to the real ones, and the loudest input cannot run over" {
+    // More inputs than one sum takes, and an output count that leaves half a panel.
+    let k: u64 = 528; let n: u64 = 40
+    for loud in [false, true] {
+        let src = std.Vec.with_capacity<f32>(k * n); let x = std.Vec.with_capacity<f32>(9 * k)
+        for i in 0u64..k * n { src.push(if loud { if i % n % 2 == 0 { 1.0f32 } else { -1.0f32 } } else { ((i * 7919 % 10007).to_f64() / 5003.0 - 1.0).to_f32() }) }
+        for i in 0u64..9 * k { x.push(if loud { 3.0f32 } else { ((i * 104729 % 10009).to_f64() / 5004.0 - 1.0).to_f32() }) }
+        let w = pack(src.view_of(), k, n); let a = std.Vec.filled<f32>(9 * n, 1.0f32); let b = a.clone()
+        mul(x.view_of(), 0, k, 9, w, mut a.view_of_mut(), 0, n)
+        middle_mul(x.view_of(), 9, Middle.from(w), mut b.view_of_mut())
+        // The loud sums are 1584; every weight alike is the worst case for rounding.
+        for i in 0u64..9 * n { assert (a[i] - b[i]).abs() < (if loud { 1.0f32 } else { 0.02f32 }) }
+    }
+}

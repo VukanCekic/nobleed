@@ -1,0 +1,171 @@
+namespace nobleed
+
+/// Why a model file was refused.
+@derive(Show)
+pub enum ModelError { NotAModel, NotAZip, Compressed, Missing { name: str }, WrongSize { name: str } }
+
+/// One tensor in the checkpoint: raw little-endian half floats at `at` in the file.
+struct TensorAt { at: u64, count: u64, wide: bool }
+
+const NONE: TensorAt = TensorAt { at: 0, count: 0, wide: false }
+
+/// A model file read in place: either safetensors or the original PyTorch checkpoint. A `.th` file is an uncompressed zip: a pickle
+/// naming the tensors, and one member per tensor. Only names and storage keys are read from the
+/// pickle; nothing in it is ever run.
+pub struct Checkpoint { bytes: std.Vec<u8>, map: std.Map<str, TensorAt> }
+
+/// Marks a model whose skip connection is gated with SiLU.
+const SILU: str = "fusion_type=silu"
+
+fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+fn le32(b: [u8], at: u64) -> u64 { le16(b, at) | (le16(b, at + 2) << 16) }
+
+fn text_at(b: [u8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in from..to { if b[i] < 128 { out.push_byte(b[i]) } }
+    out.to_str() ?? ""
+}
+
+pub fn open_checkpoint(move bytes: std.Vec<u8>) -> Checkpoint fails { ModelError } {
+    let map = std.Map.new<str, TensorAt>()
+    if bytes.len() > 2 && bytes[0] == 80 && bytes[1] == 75 { index_tensors(bytes.view_of(), mut map)? } else { index_safetensors(bytes.view_of(), mut map)? }
+    Checkpoint { bytes: move bytes, map: move map }
+}
+
+/// Reads a safetensors header: an 8-byte length, then `{"name":{"dtype":"F16","shape":[..],"data_offsets":[a,b]},..}`.
+fn index_safetensors(b: [u8], mut map: std.Map<str, TensorAt>) fails { ModelError } {
+    if b.len() < 16 || b[8] != 123 || le32(b, 4) != 0 || le32(b, 0) + 8 > b.len() { fail ModelError.NotAModel }
+    let end = le32(b, 0) + 8
+    let i: u64 = 9
+    while i < end && b[i] != 125 {
+        while i < end && b[i] != 34 { i += 1 }
+        let from = i + 1; i = from
+        while i < end && b[i] != 34 { i += 1 }
+        let name = text_at(b, from, i)
+        let body = i
+        while i < end && b[i] != 125 { i += 1 }
+        let text = text_at(b, body, i)
+        i += 1
+        if name == "__metadata__" {
+            // The one setting that changes how a layer is computed; without it that layer uses GELU.
+            if text.contains("\"fusion_type\":\"silu\"") || text.contains("\"fusion_type\": \"silu\"") { map.insert(SILU.clone(), TensorAt { at: 0, count: 1, wide: false }) }
+            continue
+        }
+        let wide = text.contains("\"F32\"")
+        if !wide && !text.contains("\"F16\"") { fail ModelError.NotAModel }
+        let q = i - 1
+        let num = [0u64; 2]
+        for k in 0u64..2 {
+            while q > body && (b[q - 1] < 48 || b[q - 1] > 57) { q -= 1 }
+            let unit: u64 = 1; let digits: u64 = 0
+            while q > body && b[q - 1] >= 48 && b[q - 1] <= 57 {
+                digits += 1
+                if digits > 15 { fail ModelError.NotAModel }
+                num[1 - k] += (b[q - 1] - 48).to_u64() * unit; unit = unit * 10; q -= 1
+            }
+            if digits == 0 { fail ModelError.NotAModel }
+        }
+        if num[1] < num[0] || end + num[1] > b.len() { fail ModelError.NotAModel }
+        map.insert(move name, TensorAt { at: end + num[0], count: (num[1] - num[0]) / (if wide { 4u64 } else { 2u64 }), wide: wide })
+    }
+}
+
+fn index_tensors(b: [u8], mut map: std.Map<str, TensorAt>) fails { ModelError } {
+    let n = b.len()
+    if n < 100 { fail ModelError.NotAZip }
+    // End-of-directory record: PyTorch writes no comment, but allow a short one.
+    let e = n - 22
+    while le32(b, e) != 0x06054b50 {
+        if e == 0 || n - e > 4096 { fail ModelError.NotAZip }
+        e -= 1
+    }
+    let members = std.Map.new<str, TensorAt>()
+    let count = le16(b, e + 10)
+    let at = le32(b, e + 16)
+    let pickle = NONE
+    for _ in 0u64..count {
+        if at + 46 > n || le32(b, at) != 0x02014b50 { fail ModelError.NotAZip }
+        if le16(b, at + 10) != 0 { fail ModelError.Compressed }
+        let size = le32(b, at + 24)
+        let nl = le16(b, at + 28)
+        let next = at + 46 + nl + le16(b, at + 30) + le16(b, at + 32)
+        let local = le32(b, at + 42)
+        if next > n || local + 30 > n { fail ModelError.NotAZip }
+        let data = local + 30 + le16(b, local + 26) + le16(b, local + 28)
+        if data + size > n { fail ModelError.NotAZip }
+        // Members are "<root>/data/<key>" and "<root>/data.pkl".
+        let slash = at + 46
+        while slash < at + 46 + nl && b[slash] != 47 { slash += 1 }
+        let rest = if slash < at + 46 + nl { text_at(b, slash + 1, at + 46 + nl) } else { "" }
+        if rest == "data.pkl" { pickle = TensorAt { at: data, count: size, wide: false } }
+        members.insert(move rest, TensorAt { at: data, count: size, wide: false })
+        at = next
+    }
+    scan_pickle(b, pickle.at, pickle.at + pickle.count, members, mut map)?
+}
+
+/// Walks the pickle's opcodes without building anything. Before each storage reference the last all-digit string is its key, the
+/// last string before that the tensor's name, and the last number how many values it holds, which tells 32-bit from half floats.
+/// Between key and number may stand the device the tensor was on, like `cpu` or `cuda:0`. Tensors that share a storage fetch its
+/// key back from the memo.
+fn scan_pickle(b: [u8], from: u64, to: u64, members: std.Map<str, TensorAt>, mut map: std.Map<str, TensorAt>) fails { ModelError } {
+    let name = ""
+    let key = ""
+    let said: u64 = 0
+    let memo = std.Map.new<u64, str>(); let fresh = false; let keyed = false
+    let i = from
+    while i < to {
+        let op = b[i]
+        i += 1
+        if op == 88 {                              // BINUNICODE
+            if i + 4 > to { fail ModelError.NotAModel }
+            let l = le32(b, i)
+            if i + 4 + l > to { fail ModelError.NotAModel }
+            let s = text_at(b, i + 4, i + 4 + l)
+            i += 4 + l
+            let digits = l > 0
+            let bytes: [u8] = s
+            for q in 0u64..bytes.len() { if bytes[q] < 48 || bytes[q] > 57 { digits = false } }
+            fresh = digits
+            let device = keyed && !s.contains(".")
+            if digits { key = move s; keyed = true } else if s != "storage" && s != "cpu" && !device { name = move s }
+        } else if op == 81 {                       // BINPERSID: a storage reference is complete
+            let path = "data/${key}"; keyed = false
+            let m = members.get(path) ?? NONE
+            let wide = said > 0 && m.count == 4 * said
+            if m.count > 0 { map.insert(name.clone(), TensorAt { at: m.at, count: m.count / (if wide { 4u64 } else { 2u64 }), wide: wide }) }
+        } else if op == 99 {                       // GLOBAL: two text lines
+            for _ in 0u64..2 { while i < to && b[i] != 10 { i += 1 }; i += 1 }
+        } else if op == 128 || op == 75 || op == 113 || op == 104 || op == 77 || op == 74 || op == 114 || op == 106 {
+            let l: u64 = if op == 77 { 2 } else if op == 74 || op == 114 || op == 106 { 4 } else { 1 }
+            if i + l > to { fail ModelError.NotAModel }
+            let v = if l == 1 { b[i].to_u64() } else if l == 2 { le16(b, i) } else { le32(b, i) }
+            i += l
+            if op == 75 || op == 77 || op == 74 { said = v }                                   // BININT1, BININT2, BININT
+            else if op == 113 || op == 114 { if fresh { memo.insert(v, key.clone()); fresh = false } }  // BINPUT
+            else if op == 104 || op == 106 { if memo.contains(v) { key = memo.get(v) ?? ""; keyed = true } }          // BINGET
+        } else if op == 71 {
+            i += 8
+        } else if op == 138 {                      // LONG1
+            if i >= to { fail ModelError.NotAModel }
+            i += 1 + b[i].to_u64()
+        } else if op == 46 { return }
+    }
+}
+
+/// The tensor called `name`, widened to `f32`. It must hold exactly `count` values.
+pub fn Checkpoint.tensor(c: Checkpoint, name: str, count: u64) -> std.Vec<f32> fails { ModelError } {
+    let t = c.map.get(name) ?? NONE
+    if t.count == 0 { fail ModelError.Missing { name: name.clone() } }
+    if t.count != count { fail ModelError.WrongSize { name: name.clone() } }
+    let v = std.Vec.with_capacity<f32>(count)
+    let b = c.bytes.view_of()
+    if t.wide { for i in 0u64..count { v.push(std.f32.from_bits(le32(b, t.at + 4 * i).to_u32())) }; return v }
+    for i in 0u64..count { v.push(std.f16.from_bits(le16(b, t.at + 2 * i).to_u16()).to_f32()) }
+    v
+}
+
+pub fn Checkpoint.has(c: Checkpoint, name: str) -> bool { c.size(name) > 0 }
+
+/// How many values the tensor called `name` holds; 0 when there is none.
+pub fn Checkpoint.size(c: Checkpoint, name: str) -> u64 { (c.map.get(name) ?? NONE).count }

@@ -1,0 +1,215 @@
+namespace nobleed.gpu
+
+// These run on the graphics card and compare with the CPU. Without an NVIDIA card they pass without checking anything.
+// `blood test --release --show-output -k card` prints the speeds.
+
+fn noise(n: u64, step: u64, m: u64) -> std.Vec<f32> {
+    let v = std.Vec.with_capacity<f32>(n)
+    for i in 0u64..n { v.push((i * step % m).to_f32() / m.to_f32() - 0.5f32) }
+    v
+}
+
+/// What the matrix units may be off by: inputs, and sums of up to 64 terms, are rounded to half precision. The largest gap seen
+/// here is 0.0022. On a whole song that leaves a difference from full precision 57 dB or more below each stem (47 dB for very
+/// quiet vocals), and the scores of 50 test clips stay the same to 0.01 dB.
+const ROUNDED: f32 = 0.0025f32
+
+/// The largest difference, relative to the largest wanted value.
+fn gap(got: [f32], want: [f32]) -> f32 {
+    let worst: f32 = 0.0f32; let top: f32 = 0.0f32
+    for i in 0u64..want.len() {
+        let g = (want[i] - got[i]).abs()
+        if !(g <= worst) { worst = g }
+        if want[i].abs() > top { top = want[i].abs() }
+    }
+    worst / top
+}
+
+fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 3) }
+
+test "the card multiplies matrices like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        let card = try { Card.open()? } catch { CardError.NoDriver => return, CardError.NoCard => return, _ => ? }
+        let mul = card.kernel(c"k_matmul")?
+        for size in [(6528u64, 576u64, 1728u64), (6528u64, 576u64, 576u64), (6528u64, 576u64, 3072u64), (6528u64, 1536u64, 576u64), (1001u64, 344u64, 128u64)] {
+            let (rows, k, n) = size
+            let x = noise(rows * k, 7919, 1009); let b = noise(n, 31, 97)
+            let pack = nobleed.pack(noise(k * n, 104729, 1013).view_of(), k, n)
+            let gx = card.keep(x.view_of())?; let gw = card.keep(pack.data.view_of())?; let gb = card.keep(b.view_of())?; let go = card.room(rows * n)?
+            let args = [gx, rows * k, gw, pack.data.len(), gb, n, go, rows * n, rows, k, n]
+            let best: u64 = 0xffffffffffff
+            for _ in 0u64..5 {
+                let s = std.perf.now_ns()
+                for _ in 0u64..4 { card.run(mul, (n + 63) / 64, (rows + 127) / 128, 128, NEAR_MUL, args)? }
+                card.wait()?
+                let d = (std.perf.now_ns() - s) / 4; if d < best { best = d }
+            }
+            let got = std.Vec.filled<f32>(rows * n, 0.0f32); card.get(mut got.view_of_mut(), go)?
+            let want = std.Vec.filled<f32>(rows * n, 0.0f32)
+            for r in 0u64..rows { for i in 0u64..n { want[r * n + i] = b[i] } }
+            nobleed.mul(x.view_of(), 0, k, rows, pack, mut want.view_of_mut(), 0, n)
+            let g = gap(got.view_of(), want.view_of())
+            std.sys.Stdio.write_out("${rows} x ${k} x ${n}: ${ms(best)} ms, ${std.text.fmt_f64_fixed(2.0 * (rows * k * n).to_f64() / best.to_f64() / 1000.0, 2)} Tflop/s, gap ${g}\n")?
+            assert g < 0.00001f32
+        }
+        card.close()
+    } } } }
+}
+
+fn made(k: u64, n: u64, seed: u64) -> nobleed.Lin {
+    // Small enough that values stay of order one from layer to layer.
+    let w = noise(k * n, 104729 + 2 * seed, 1013); let g = 3.0f32 / k.to_f32().sqrt()
+    for i in 0u64..w.len() { w[i] = w[i] * g }
+    nobleed.Lin { w: nobleed.pack(w.view_of(), k, n), b: noise(n, 31 + seed, 97) }
+}
+
+/// Fills the working memory with what is no number, so that a kernel that reads leftovers is found out.
+fn Engine.spoil(e: Engine) needs { Cuda } fails { CardError } {
+    for b in [e.desk.a, e.desk.q, e.desk.k, e.desk.kv, e.desk.u, e.desk.g] { e.card.put(b.at, std.Vec.filled<f32>(b.n, std.f32.from_bits(0x7fff7fffu32)).view_of())? }
+}
+
+fn check_layer(full: bool) needs { Cuda, WinLoad, UnixLoad, Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio } fails { CardError, std.sys.IoError } {
+    let e = try { Engine.open(full, false)? } catch { CardError.NoDriver => return, CardError.NoCard => return, _ => ? }
+    defer e.close()
+    let rot = nobleed.rotary(256)
+    for size in [(576u64, 1536u64, 128u64, 51u64), (576u64, 1536u64, 51u64, 128u64), (128u64, 344u64, 204u64, 128u64)] {
+        let (d, half, seqs, len) = size
+        let scale = noise(d, 17, 53); for i in 0u64..d { scale[i] = scale[i] + 1.0f32 }
+        let nk = scale.clone(); for i in 0u64..d { nk[i] = nk[i] * 0.5f32 }
+        let l = nobleed.Xf { d: d, n1: scale.clone(), n2: scale.clone(), nq: scale.clone(), nk: move nk, qkv: made(d, 3 * d, 1), out: made(d, d, 2), gate: made(d, 2 * half, 3), down: made(half, d, 4), half: half }
+        let x = noise(seqs * len * d, 7919, 100003)
+        let want = l.run(x.view_of(), seqs, len, true, rot.view_of())
+        let g = e.xf(l)?; let from = e.card.hold(x.view_of())?; let y = e.card.buf(x.len())?
+        e.spoil()?
+        let t = std.perf.now_ns()
+        e.turn(from, y, seqs, len, d)?; e.layer(g, y, seqs, len)?; e.card.wait()?
+        t = std.perf.now_ns() - t
+        let got = std.Vec.filled<f32>(x.len(), 0.0f32); e.card.get(mut got.view_of_mut(), y.at)?
+        let off = gap(got.view_of(), want.view_of())
+        std.sys.Stdio.write_out("${seqs} x ${len} x ${d}: ${ms(t)} ms ${if e.units { "on matrix units" } else { "in full" }}, gap ${off}\n")?
+        assert off < (if e.units { ROUNDED } else { 0.00005f32 })
+        if e.units {
+            // The same with the sequences lying across, as the band layers have them: not one bit may change.
+            let back = e.card.buf(x.len())?; let there = std.Vec.filled<f32>(x.len(), 0.0f32)
+            e.quick_layer(g, from, seqs, len, true)?; e.turn(from, back, seqs, len, d)?
+            e.card.get(mut there.view_of_mut(), back.at)?
+            for i in 0u64..got.len() { assert there[i] == got[i] }
+        }
+    }
+}
+
+test "a transformer layer on the card matches the CPU's in full precision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        check_layer(true)?
+    } } } }
+}
+
+test "a transformer layer on the card matches the CPU's on matrix units" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        check_layer(false)?
+    } } } }
+}
+
+fn check_mixer(full: bool) needs { Cuda, WinLoad, UnixLoad, Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio } fails { CardError, std.sys.IoError } {
+    let e = try { Engine.open(full, false)? } catch { CardError.NoDriver => return, CardError.NoCard => return, _ => ? }
+    defer e.close()
+    let gamma = noise(TW, 17, 53); let beta = noise(TW, 19, 59)
+    let gate = made(TD, 2 * TW, 5)
+    for i in nobleed.TH..TW { gate.b[i] = 0.0f32; gate.b[TW + i] = 0.0f32; gamma[i] = 0.0f32; beta[i] = 0.0f32 }
+    for p in 0u64..TD { for i in nobleed.TH..TW { gate.w.data[(i / 16 * TD + p) * 16 + i % 16] = 0.0f32 } }
+    let l = nobleed.TimeMix { conv: noise(7 * TD, 23, 61), cb: noise(TD, 29, 67), norm: noise(TD, 37, 71), gate: move gate, gamma: move gamma, beta: move beta, down: made(TW, TD, 6) }
+    let x = noise(BANDS * PADDED * TD, 7919, 100003); let want = x.clone()
+    for k in 0u64..BANDS { l.apply(mut want.slice_mut(k * PADDED * TD, (k + 1) * PADDED * TD), PADDED) }
+    let g = e.mix(l)?; let y = e.card.hold(x.view_of())?
+    e.spoil()?
+    e.mixed(g, y, BANDS, PADDED)?
+    let got = std.Vec.filled<f32>(x.len(), 0.0f32); e.card.get(mut got.view_of_mut(), y.at)?
+    let off = gap(got.view_of(), want.view_of())
+    std.sys.Stdio.write_out("time mixer gap ${off}\n")?
+    assert off < (if e.units { ROUNDED } else { 0.00005f32 })
+}
+
+test "the time mixer on the card matches the CPU's in full precision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        check_mixer(true)?
+    } } } }
+}
+
+test "the time mixer on the card matches the CPU's on matrix units" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        check_mixer(false)?
+    } } } }
+}
+
+/// What `y` holds.
+fn there(e: Engine, y: Buf) -> std.Vec<f32> needs { Cuda } fails { CardError } { let v = std.Vec.filled<f32>(y.n, 0.0f32); e.card.get(mut v.view_of_mut(), y.at)?; v }
+
+fn long_layer(full: bool) needs { Cuda, WinLoad, UnixLoad, Heap, std.Unsafe, std.tasks.Tasks, std.sys.Stdio } fails { CardError, std.sys.IoError } {
+    let e = try { Engine.open(full, true)? } catch { CardError.NoDriver => return, CardError.NoCard => return, _ => ? }
+    defer e.close()
+    let d = nobleed.BS_DIM; let freqs = std.Vec.new<f32>()
+    for i in 0u64..32 { freqs.push((-(i.to_f64()) / 32.0 * 9.21034037197618273607).exp().to_f32()) }
+    let rot = nobleed.bs_rotary(freqs.view_of(), 1280)
+    let n1 = noise(d, 17, 53); for i in 0u64..d { n1[i] = n1[i] + 1.0f32 }
+    // As in a real model, keys carry 1 / sqrt(64), and only the gates have a bias.
+    let ask = made(d, nobleed.BS_ASK, 1); for i in nobleed.BS_WIDE * d..2 * nobleed.BS_WIDE * d { ask.w.data[i] = ask.w.data[i] * 0.125f32 }
+    for i in 0u64..3 * nobleed.BS_WIDE { ask.b[i] = 0.0f32 }
+    let l = nobleed.BsXf { n1: n1.clone(), n2: move n1, ask: move ask, out: made(nobleed.BS_WIDE, d, 2), up: made(d, nobleed.BS_INNER, 3), down: made(nobleed.BS_INNER, d, 4) }
+    let g = e.bs_xf(l)?; let gr = e.card.hold((if e.units { swift_rotary(rot.view_of(), 1280) } else { rot.clone() }).view_of())?
+    // Longer than a group's memory holds, not a multiple of anything, more rows than are worked on at once, and short windows, where
+    // more than the last 64 places are empty.
+    for size in [(17u64, 1151u64), (62u64, 1151u64), (300u64, 62u64), (300u64, 90u64), (3u64, 5u64), (2u64, 170u64)] {
+        let (seqs, real) = size; let len = if !e.units { real } else if real == 62 || real == 90 { e.across(real) } else { e.held(real) }
+        let x = noise(seqs * real * d, 7919, 100003); let want = x.clone(); let away = nobleed.BsRoom.new(seqs * real); l.run(mut want.view_of_mut(), seqs, real, false, rot.view_of(), mut away)
+        // Rows past the end of a sequence hold something, which nothing may take notice of.
+        let padded = std.Vec.filled<f32>(seqs * len * d, 0.75f32)
+        for s in 0u64..seqs { for i in 0u64..real * d { padded[s * len * d + i] = x[s * real * d + i] } }
+        let y = e.card.hold(padded.view_of())?; let room = e.bs_room(if e.units { seqs * len } else { TOKENS })?
+        for b in [room.a, room.ask, room.heard, room.hidden, room.gates] { e.card.put(b.at, std.Vec.filled<f32>(b.n, std.f32.from_bits(0x7fff7fffu32)).view_of())? }
+        e.card.wait()?; let t = std.perf.now_ns()
+        if e.units { e.swift_layer(g, room, y, gr, seqs, len, real, false)? } else { e.long_layer(g, room, y, gr, seqs, len)? }
+        e.card.wait()?; t = std.perf.now_ns() - t
+        let all = there(e, y)?; let got = std.Vec.with_capacity<f32>(x.len())
+        for s in 0u64..seqs { for i in 0u64..real * d { got.push(all[s * len * d + i]) } }
+        let off = gap(got.view_of(), want.view_of())
+        std.sys.Stdio.write_out("${seqs} x ${real}: ${ms(t)} ms ${if e.units { "on matrix units" } else { "in full" }}, gap ${off}\n")?
+        assert off < (if e.units { ROUNDED } else { 0.00005f32 })
+        if e.units {
+            // The same with the sequences lying across, as the band layers have them: not one bit may change.
+            let flat = std.Vec.filled<f32>(x.len(), 0.0f32)
+            for s in 0u64..seqs { for t in 0u64..real { for i in 0u64..d { flat[(t * seqs + s) * d + i] = x[(s * real + t) * d + i] } } }
+            let z = e.card.hold(flat.view_of())?
+            e.swift_layer(g, room, z, gr, seqs, len, real, true)?
+            let over = there(e, z)?
+            for s in 0u64..seqs { for t in 0u64..real { for i in 0u64..d { assert over[(t * seqs + s) * d + i] == got[(s * real + t) * d + i] } } }
+        }
+    }
+}
+
+test "a BS-Roformer layer on the card matches the CPU's in full precision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } { long_layer(true)? } } } }
+}
+
+test "a BS-Roformer layer on the card matches the CPU's on matrix units" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } { long_layer(false)? } } } }
+}
+
+test "tanh and the mask gates on the card match the CPU's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Unsafe } { provide { WinLoad, UnixLoad, Heap } { provide { Cuda } {
+        let e = try { Engine.open(true, true)? } catch { CardError.NoDriver => return, CardError.NoCard => return, _ => ? }
+        defer e.close()
+        let x = noise(1000 * 48, 7919, 100003); for i in 0u64..x.len() { x[i] = x[i] * 12.0f32 }
+        let y = e.card.hold(x.view_of())?
+        e.bend(y, x.len(), true)?
+        let got = there(e, y)?; for i in 0u64..x.len() { assert (got[i].to_f64() - x[i].to_f64().tanh()).abs() < 0.0000003 }
+        // Rows of 24 values and 24 gates into columns 8 to 32 of rows of 40, first over what is there, then on top.
+        let want = std.Vec.filled<f32>(1000 * 24, 0.0f32); nobleed.glu(x.view_of(), 1000, 24, mut want.view_of_mut())
+        let from = e.card.hold(x.view_of())?; let to = e.card.hold(std.Vec.filled<f32>(1000 * 40, 7.0f32).view_of())?
+        for add in 0u64..2 { e.card.run(e.run.share, groups(1000 * 24 / 8), 1, 128, 0, [from.at, from.n, to.at, to.n, 24, 1000 * 24, 8, 40, add])? }
+        let sum = there(e, to)?
+        for r in 0u64..1000 { for i in 0u64..40 {
+            let w = if i >= 8 && i < 32 { 2.0f32 * want[r * 24 + i - 8] } else { 7.0f32 }
+            assert (sum[r * 40 + i] - w).abs() < 0.000005f32
+        } }
+    } } } }
+}
